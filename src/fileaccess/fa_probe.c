@@ -513,7 +513,7 @@ fa_lavf_load_meta(metadata_t *md, AVFormatContext *fctx,
     }
   }
 
-  if(has_attached_pic && url != NULL) {
+  if(has_attached_pic && !has_video && url != NULL) {
     char cover_url_buf[URL_MAX];
     snprintf(cover_url_buf, sizeof(cover_url_buf), "%s#cover", url);
     rstr_t *cover_url = rstr_alloc(cover_url_buf);

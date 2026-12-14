@@ -125,6 +125,11 @@ video_decoder_set_current_time(video_decoder_t *vd, int64_t user_time,
   if(pts == PTS_UNSET)
     return;
 
+  hts_mutex_lock(&vd->vd_mp->mp_clock_mutex);
+  vd->vd_mp->mp_video_clock = pts;
+  vd->vd_mp->mp_video_clock_epoch = epoch;
+  hts_mutex_unlock(&vd->vd_mp->mp_clock_mutex);
+
   vd->vd_subpts_user_time = user_time - vd->vd_mp->mp_svdelta;
   vd->vd_subpts_ts = pts - vd->vd_mp->mp_svdelta;
 
@@ -249,15 +254,47 @@ vd_thread(void *aux)
     } else if(data != NULL) {
 
       if(vd->vd_hold) {
-	hts_cond_wait(&mq->mq_avail, &mp->mp_mutex);
-	continue;
-      }
+        int sync_advance = 0;
+        int64_t aclk = PTS_UNSET;
+        hts_mutex_lock(&mp->mp_clock_mutex);
+        aclk = mp->mp_audio_clock;
+        int aep = mp->mp_audio_clock_epoch;
+        int64_t vclk = mp->mp_video_clock;
+        int vep = mp->mp_video_clock_epoch;
+        hts_mutex_unlock(&mp->mp_clock_mutex);
 
-      TAILQ_REMOVE(&mq->mq_q_data, data, mb_link);
-      mp_check_underrun(mp);
-      mb = data;
-      if(mb->mb_dts != PTS_UNSET)
-        mq->mq_last_deq_dts = mb->mb_dts;
+        if(aclk != PTS_UNSET && aep == mp->mp_epoch &&
+           vclk != PTS_UNSET && vep == mp->mp_epoch &&
+           aclk - vclk > 50000 &&
+           vd->vd_sync_catchup < 90 &&
+           data->mb_data_type == MB_VIDEO &&
+           data->mb_epoch == mp->mp_epoch &&
+           data->mb_cw != NULL && data->mb_cw->decode_locked == NULL) {
+          int64_t ts = (data->mb_pts != PTS_UNSET) ? data->mb_pts : data->mb_dts;
+          if(ts != PTS_UNSET && ts < aclk + 40000) {
+            sync_advance = 1;
+            vd->vd_sync_catchup++;
+          }
+        }
+        if(!sync_advance) {
+          hts_cond_wait(&mq->mq_avail, &mp->mp_mutex);
+          continue;
+        }
+        TAILQ_REMOVE(&mq->mq_q_data, data, mb_link);
+        mp_check_underrun(mp);
+        mb = data;
+        if(mb->mb_dts != PTS_UNSET)
+          mq->mq_last_deq_dts = mb->mb_dts;
+        int64_t vts = (mb->mb_pts != PTS_UNSET) ? mb->mb_pts : mb->mb_dts;
+        if(vts != PTS_UNSET && vts < aclk - 40000)
+          mb->mb_skip = 1;
+      } else {
+        TAILQ_REMOVE(&mq->mq_q_data, data, mb_link);
+        mp_check_underrun(mp);
+        mb = data;
+        if(mb->mb_dts != PTS_UNSET)
+          mq->mq_last_deq_dts = mb->mb_dts;
+      }
 
     } else {
       hts_cond_wait(&mq->mq_avail, &mp->mp_mutex);
@@ -310,10 +347,12 @@ vd_thread(void *aux)
 
     case MB_CTRL_PAUSE:
       vd->vd_hold = 1;
+      vd->vd_sync_catchup = 0;
       break;
 
     case MB_CTRL_PLAY:
       vd->vd_hold = 0;
+      vd->vd_sync_catchup = 0;
       break;
 
     case MB_CTRL_FLUSH:
@@ -322,6 +361,10 @@ vd_thread(void *aux)
         mq->mq_no_data_interest = 0;
         cur = NULL;
       }
+      vd->vd_sync_catchup = 0;
+      hts_mutex_lock(&mp->mp_clock_mutex);
+      mp->mp_video_clock = PTS_UNSET;
+      hts_mutex_unlock(&mp->mp_clock_mutex);
       vd_init_timings(vd);
       vd->vd_interlaced = 0;
 

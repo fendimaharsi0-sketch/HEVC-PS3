@@ -50,6 +50,105 @@ static hts_lwmutex_t mutex __attribute__((aligned(8)));
 static tlsf_pool gpool;
 uint32_t heap_base;
 
+#define SYSFB_MAX_SLOTS 128
+#define SYSFB_PAGE_ALIGN 65536u
+#define SYSFB_FALLBACK_MIN 16384u
+#define SYSFB_DIRECT_FFMPEG_MIN 524288u
+#define SYSFB_HEADROOM_MIN (14u * 1024u * 1024u)
+typedef struct {
+  sys_mem_addr_t addr;
+  size_t         size;
+} sysfb_slot_t;
+static sysfb_slot_t sysfb_slots[SYSFB_MAX_SLOTS];
+
+extern void my_trace(const char *fmt, ...);
+
+static inline int
+is_tlsf_ptr(const void *ptr)
+{
+  uintptr_t a = (uintptr_t)ptr;
+  uintptr_t b = (uintptr_t)heap_base;
+  return a >= b && a < b + (uintptr_t)total_avail;
+}
+
+static size_t
+sysfb_alloc_size(size_t bytes)
+{
+  return (bytes + (SYSFB_PAGE_ALIGN - 1u)) & ~(size_t)(SYSFB_PAGE_ALIGN - 1u);
+}
+
+static int
+sysfb_has_headroom(size_t bytes)
+{
+  struct {
+    uint32_t total;
+    uint32_t avail;
+  } mi = { 0, 0 };
+  Lv2Syscall1(352, (uint64_t)(uintptr_t)&mi);
+  size_t allocsize = sysfb_alloc_size(bytes);
+  return (size_t)mi.avail >= (SYSFB_HEADROOM_MIN + allocsize);
+}
+
+static void *
+sysfb_alloc(size_t bytes)
+{
+  size_t allocsize = sysfb_alloc_size(bytes);
+  if(allocsize == 0)
+    return NULL;
+
+  sys_mem_addr_t taddr = 0;
+  if(sysMemoryAllocate(allocsize, SYS_MEMORY_PAGE_SIZE_64K, &taddr) != 0)
+    return NULL;
+
+  hts_lwmutex_lock(&mutex);
+  for(int i = 0; i < SYSFB_MAX_SLOTS; i++) {
+    if(sysfb_slots[i].addr == 0) {
+      sysfb_slots[i].addr = taddr;
+      sysfb_slots[i].size = allocsize;
+      hts_lwmutex_unlock(&mutex);
+      return (void *)(uintptr_t)taddr;
+    }
+  }
+  hts_lwmutex_unlock(&mutex);
+  sysMemoryFree(taddr);
+  return NULL;
+}
+
+static size_t
+sysfb_lookup_size(const void *ptr)
+{
+  sys_mem_addr_t target = (sys_mem_addr_t)(uintptr_t)ptr;
+  size_t sz = 0;
+  hts_lwmutex_lock(&mutex);
+  for(int i = 0; i < SYSFB_MAX_SLOTS; i++) {
+    if(sysfb_slots[i].addr == target) {
+      sz = sysfb_slots[i].size;
+      break;
+    }
+  }
+  hts_lwmutex_unlock(&mutex);
+  return sz;
+}
+
+static void
+sysfb_free(void *ptr)
+{
+  sys_mem_addr_t target = (sys_mem_addr_t)(uintptr_t)ptr;
+  int found = 0;
+  hts_lwmutex_lock(&mutex);
+  for(int i = 0; i < SYSFB_MAX_SLOTS; i++) {
+    if(sysfb_slots[i].addr == target) {
+      sysfb_slots[i].addr = 0;
+      sysfb_slots[i].size = 0;
+      found = 1;
+      break;
+    }
+  }
+  hts_lwmutex_unlock(&mutex);
+  if(found)
+    sysMemoryFree(target);
+}
+
 /**
  * @brief Initializes the TLSF dynamic memory allocator on PlayStation 3.
  *
@@ -185,14 +284,12 @@ memtrace(void)
   tlsf_walk_heap(gpool, mywalker, &ms);
   hts_lwmutex_unlock(&mutex);
 
-  tracelog(TRACE_NO_PROP, TRACE_ERROR, "MEMORY",
-        "Memory allocator status -- Used: %d (%d segs) Free: %d (%d segs)",
-        ms.used, ms.used_segs, ms.free, ms.free_segs);
+  my_trace("MEMORY: Used: %d (%d segs) Free: %d (%d segs)\n",
+           ms.used, ms.used_segs, ms.free, ms.free_segs);
 
   for(int i = 0; i < 33; i++) {
-    tracelog(TRACE_NO_PROP, TRACE_ERROR, "MEMORY",
-          "%2d: %8d %8d",
-          i, ms.hist_used[i], ms.hist_free[i]);
+    if(ms.hist_used[i] || ms.hist_free[i])
+      my_trace("MEMORY %2d: %8d %8d\n", i, ms.hist_used[i], ms.hist_free[i]);
   }
 }
 
@@ -208,6 +305,8 @@ void *malloc(size_t bytes)
   hts_lwmutex_lock(&mutex);
   r = tlsf_malloc(gpool, bytes);
   hts_lwmutex_unlock(&mutex);
+  if(r == NULL && bytes >= SYSFB_FALLBACK_MIN)
+    r = sysfb_alloc(bytes);
   if(r == NULL) {
     memtrace();
     panic("OOM: malloc(%d)", (int)bytes);
@@ -225,6 +324,11 @@ void free(void *ptr)
 
   if(__builtin_expect(gpool == NULL, 0))
     return;
+
+  if(!is_tlsf_ptr(ptr)) {
+    sysfb_free(ptr);
+    return;
+  }
 
   hts_lwmutex_lock(&mutex);
   tlsf_free(gpool, ptr);
@@ -244,9 +348,31 @@ void *realloc(void *ptr, size_t bytes)
   if(__builtin_expect(gpool == NULL, 0))
     mallocsetup();
 
+  if(ptr != NULL && !is_tlsf_ptr(ptr)) {
+    size_t old_sz = sysfb_lookup_size(ptr);
+    if(old_sz >= bytes)
+      return ptr;
+    r = malloc(bytes);
+    if(r != NULL && old_sz > 0) {
+      memcpy(r, ptr, old_sz < bytes ? old_sz : bytes);
+      sysfb_free(ptr);
+    }
+    return r;
+  }
+
   hts_lwmutex_lock(&mutex);
   r = tlsf_realloc(gpool, ptr, bytes);
   hts_lwmutex_unlock(&mutex);
+  if(r == NULL && bytes >= SYSFB_FALLBACK_MIN) {
+    r = sysfb_alloc(bytes);
+    if(r != NULL && ptr != NULL) {
+      size_t old_sz = tlsf_block_size(ptr);
+      memcpy(r, ptr, old_sz < bytes ? old_sz : bytes);
+      hts_lwmutex_lock(&mutex);
+      tlsf_free(gpool, ptr);
+      hts_lwmutex_unlock(&mutex);
+    }
+  }
   if(r == NULL) {
     memtrace();
     panic("OOM: realloc(%p, %d)", ptr, (int)bytes);
@@ -267,6 +393,8 @@ void *memalign(size_t align, size_t bytes)
   hts_lwmutex_lock(&mutex);
   r = tlsf_memalign(gpool, align, bytes);
   hts_lwmutex_unlock(&mutex);
+  if(r == NULL && bytes >= SYSFB_FALLBACK_MIN && align <= SYSFB_PAGE_ALIGN)
+    r = sysfb_alloc(bytes);
   if(r == NULL) {
     memtrace();
     panic("OOM: memalign(%d, %d)", (int)align, (int)bytes);
@@ -302,6 +430,9 @@ void *calloc(size_t nmemb, size_t bytes)
   hts_lwmutex_lock(&mutex);
   void *r = tlsf_malloc(gpool, total);
   hts_lwmutex_unlock(&mutex);
+
+  if(r == NULL && total >= SYSFB_FALLBACK_MIN)
+    r = sysfb_alloc(total);
 
   if(r == NULL) {
     memtrace();
@@ -448,14 +579,20 @@ mymalloc(size_t bytes)
   if(__builtin_expect(gpool == NULL, 0))
     mallocsetup();
 
-  hts_lwmutex_lock(&mutex);
-  void *r = tlsf_malloc(gpool, bytes);
-  hts_lwmutex_unlock(&mutex);
+  void *r = NULL;
+  if(bytes >= SYSFB_DIRECT_FFMPEG_MIN && sysfb_has_headroom(bytes))
+    r = sysfb_alloc(bytes);
+  if(r == NULL) {
+    hts_lwmutex_lock(&mutex);
+    r = tlsf_malloc(gpool, bytes);
+    hts_lwmutex_unlock(&mutex);
+  }
+  if(r == NULL && bytes >= SYSFB_FALLBACK_MIN)
+    r = sysfb_alloc(bytes);
 
   if(r == NULL) {
     memtrace();
-    tracelog(TRACE_NO_PROP, TRACE_ERROR, "MEMORY",
-          "malloc(%d) failed", (int)bytes);
+    my_trace("MEMORY: mymalloc(%d) failed\n", (int)bytes);
     errno = ENOMEM;
   }
   return r;
@@ -468,14 +605,36 @@ myrealloc(void *ptr, size_t bytes)
   if(__builtin_expect(gpool == NULL, 0))
     mallocsetup();
 
+  void *r;
+  if(ptr != NULL && !is_tlsf_ptr(ptr)) {
+    size_t old_sz = sysfb_lookup_size(ptr);
+    if(old_sz >= bytes)
+      return ptr;
+    r = mymalloc(bytes);
+    if(r != NULL && old_sz > 0) {
+      memcpy(r, ptr, old_sz < bytes ? old_sz : bytes);
+      sysfb_free(ptr);
+    }
+    return r;
+  }
+
   hts_lwmutex_lock(&mutex);
-  void *r = tlsf_realloc(gpool, ptr, bytes);
+  r = tlsf_realloc(gpool, ptr, bytes);
   hts_lwmutex_unlock(&mutex);
+  if(r == NULL && bytes >= SYSFB_FALLBACK_MIN) {
+    r = sysfb_alloc(bytes);
+    if(r != NULL && ptr != NULL) {
+      size_t old_sz = tlsf_block_size(ptr);
+      memcpy(r, ptr, old_sz < bytes ? old_sz : bytes);
+      hts_lwmutex_lock(&mutex);
+      tlsf_free(gpool, ptr);
+      hts_lwmutex_unlock(&mutex);
+    }
+  }
 
   if(r == NULL) {
     memtrace();
-    tracelog(TRACE_NO_PROP, TRACE_ERROR, "MEMORY",
-          "realloc(%d) failed", (int)bytes);
+    my_trace("MEMORY: myrealloc(%d) failed\n", (int)bytes);
     errno = ENOMEM;
   }
   return r;
@@ -493,8 +652,7 @@ mycalloc(size_t nmemb, size_t bytes)
     memset(r, 0, bytes * nmemb);
   } else {
     memtrace();
-    tracelog(TRACE_NO_PROP, TRACE_ERROR, "MEMORY",
-          "calloc(%d,%d) failed", (int)nmemb, (int)bytes);
+    my_trace("MEMORY: mycalloc(%d,%d) failed\n", (int)nmemb, (int)bytes);
     errno = ENOMEM;
   }
   return r;
@@ -511,13 +669,19 @@ mymemalign(size_t align, size_t bytes)
   if(__builtin_expect(gpool == NULL, 0))
     mallocsetup();
 
-  hts_lwmutex_lock(&mutex);
-  void *r = tlsf_memalign(gpool, align, bytes);
-  hts_lwmutex_unlock(&mutex);
+  void *r = NULL;
+  if(bytes >= SYSFB_DIRECT_FFMPEG_MIN && align <= SYSFB_PAGE_ALIGN && sysfb_has_headroom(bytes))
+    r = sysfb_alloc(bytes);
+  if(r == NULL) {
+    hts_lwmutex_lock(&mutex);
+    r = tlsf_memalign(gpool, align, bytes);
+    hts_lwmutex_unlock(&mutex);
+  }
+  if(r == NULL && bytes >= SYSFB_FALLBACK_MIN && align <= SYSFB_PAGE_ALIGN)
+    r = sysfb_alloc(bytes);
   if(r == NULL) {
     memtrace();
-    tracelog(TRACE_NO_PROP, TRACE_ERROR, "MEMORY",
-          "memalign(%d,%d) failed", (int)align, (int)bytes);
+    my_trace("MEMORY: mymemalign(%d,%d) failed\n", (int)align, (int)bytes);
     errno = ENOMEM;
   }
   return r;
@@ -536,6 +700,11 @@ myfree(void *ptr)
   if(__builtin_expect(gpool == NULL, 0))
     return;
 
+  if(!is_tlsf_ptr(ptr)) {
+    sysfb_free(ptr);
+    return;
+  }
+
   hts_lwmutex_lock(&mutex);
   tlsf_free(gpool, ptr);
   hts_lwmutex_unlock(&mutex);
@@ -547,6 +716,8 @@ arch_malloc_size(void *ptr)
 {
   if(ptr == NULL || __builtin_expect(gpool == NULL, 0))
     return 0;
+  if(!is_tlsf_ptr(ptr))
+    return sysfb_lookup_size(ptr);
   return tlsf_block_size(ptr);
 }
 

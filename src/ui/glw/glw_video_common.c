@@ -208,7 +208,11 @@ glw_video_compute_avdiff(glw_root_t *gr, media_pipe_t *mp,
 
   hts_mutex_lock(&mp->mp_clock_mutex);
 
-  int64_t aclock = mp->mp_audio_clock + gr->gr_frame_start_avtime
+  int64_t ref_avtime = (mp->mp_hold_gate && mp->mp_hold_start_avtime > 0)
+    ? mp->mp_hold_start_avtime
+    : gr->gr_frame_start_avtime;
+
+  int64_t aclock = mp->mp_audio_clock + ref_avtime
     - mp->mp_audio_clock_avtime + mp->mp_avdelta;
 
   if(mp->mp_audio_clock_epoch != epoch) {
@@ -378,17 +382,38 @@ glw_video_newframe_blend(glw_video_t *gv, video_decoder_t *vd, int flags,
     if(sa != NULL) {
       /* Continue to display last frame */
       gv->gv_sa = sa;
-      gv->gv_sa = NULL;
+      gv->gv_sb = NULL;
     } else {
       gv->gv_sa = NULL;
-      gv->gv_sa = NULL;
+      gv->gv_sb = NULL;
     }
 
   } else {
 
     sb = TAILQ_NEXT(sa, gvs_link);
 
-    if(!vd->vd_hold) {
+    if(vd->vd_hold) {
+      gv->gv_was_held = 1;
+      if(sb != NULL && sa->gvs_pts != PTS_UNSET) {
+        hts_mutex_lock(&mp->mp_clock_mutex);
+        int64_t aclk = mp->mp_audio_clock;
+        int aep = mp->mp_audio_clock_epoch;
+        hts_mutex_unlock(&mp->mp_clock_mutex);
+        if(aclk != PTS_UNSET && aep == sa->gvs_epoch && (aclk - sa->gvs_pts) > 40000) {
+          gv->gv_sa = NULL;
+          release(gv, sa, &gv->gv_decoded_queue);
+          kalman_init(&gv->gv_avfilter);
+          goto again;
+        }
+      }
+      gv->gv_sa = sa;
+      gv->gv_sb = NULL;
+    } else {
+      if(gv->gv_was_held) {
+        gv->gv_was_held = 0;
+        gv->gv_avdiff_x = 0;
+        kalman_init(&gv->gv_avfilter);
+      }
       int output_duration;
       output_duration = glw_video_compute_output_duration(gv, frame_duration);
 

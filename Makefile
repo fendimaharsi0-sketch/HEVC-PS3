@@ -28,13 +28,13 @@ endif
 export PSL1GHT	?= $(PS3DEV)
 export PATH	:= $(PS3DEV)/bin:$(PS3DEV)/ppu/bin:$(PATH)
 
-TITLE		:= Movian Next
-APPID		:= HTSS00004
+TITLE		:= Movian HEVC
+APPID		:= HTSS00005
 CONTENTID	:= UP0001-$(APPID)_00-0000000000000000
 APPNAME		:= movian
-APPNAMEUSER	:= Movian Next
+APPNAMEUSER	:= Movian HEVC
 APPVER		?= 1.0
-PKGNAME		?= movian-next
+PKGNAME		?= movian-hevc
 ICON0		:= $(CURDIR)/support/ps3icon.png
 SFOXML		:= $(CURDIR)/support/sfo.xml
 
@@ -679,6 +679,40 @@ ${BUILDDIR}/src/image/%.o : CFLAGS = ${CFLAGS_std} ${OPTFLAGS_O3}
 ${BUILDDIR}/src/arch/ps3/ps3_audio.o : CFLAGS = ${CFLAGS_std} ${OPTFLAGS_O3}
 ${BUILDDIR}/src/arch/ps3/%.o : CFLAGS += -fno-lto
 
+SPU_CC       := $(PS3DEV)/spu/bin/spu-gcc
+SPU_STRIP    := $(PS3DEV)/spu/bin/spu-strip
+SPU_HEVC_SRCS := src/arch/ps3/spu_hevc/main.c \
+                 src/arch/ps3/spu_hevc/hevc_spu_deblock.c \
+                 src/arch/ps3/spu_hevc/hevc_spu_sao.c \
+                 src/arch/ps3/spu_hevc/hevc_spu_pack.c \
+                 src/arch/ps3/spu_hevc/hevc_spu_recon.c
+SPU_HEVC_HDRS := src/arch/ps3/spu_hevc/hevc_spu_job.h \
+                 src/arch/ps3/spu_hevc/spu_dma.h
+SPU_HEVC_ENT_SRCS := src/arch/ps3/spu_hevc/ent_main.c \
+                     src/arch/ps3/spu_hevc/hevc_spu_ent.c
+SPU_HEVC_ENT_HDRS := src/arch/ps3/spu_hevc/hevc_ent_job.h \
+                     src/arch/ps3/spu_hevc/hevc_spu_job.h \
+                     src/arch/ps3/spu_hevc/spu_dma.h
+SPU_HEVC_CFLAGS := -Wall -Wextra -Werror -std=gnu99 -I$(PS3DEV)/spu/include -I$(C)/src/arch/ps3/spu_hevc
+
+$(BUILDDIR)/spu_hevc_recon.o: src/arch/ps3/spu_hevc/hevc_spu_recon.c $(SPU_HEVC_HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(SPU_CC) -O2 $(SPU_HEVC_CFLAGS) -c $(C)/$< -o $@
+
+$(BUILDDIR)/spu_hevc.elf: $(filter-out src/arch/ps3/spu_hevc/hevc_spu_recon.c,$(SPU_HEVC_SRCS)) $(BUILDDIR)/spu_hevc_recon.o $(SPU_HEVC_HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(SPU_CC) -O3 $(SPU_HEVC_CFLAGS) $(addprefix $(C)/,$(filter-out src/arch/ps3/spu_hevc/hevc_spu_recon.c,$(SPU_HEVC_SRCS))) $(BUILDDIR)/spu_hevc_recon.o -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
+	$(SPU_STRIP) -s -o $@ $@.unstripped
+
+$(BUILDDIR)/spu_hevc_ent.elf: $(SPU_HEVC_ENT_SRCS) $(SPU_HEVC_ENT_HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(SPU_CC) -O2 $(SPU_HEVC_CFLAGS) $(addprefix $(C)/,$(SPU_HEVC_ENT_SRCS)) -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
+	$(SPU_STRIP) -s -o $@ $@.unstripped
+
+$(BUILDDIR)/src/arch/ps3/ps3_hevc_spu_bin.o: src/arch/ps3/ps3_hevc_spu_bin.S $(BUILDDIR)/spu_hevc.elf $(BUILDDIR)/spu_hevc_ent.elf Makefile
+	@mkdir -p $(dir $@)
+	$(CC) -mcpu=cell -mminimal-toc -Wa,-I$(BUILDDIR) -c -o $@ $(C)/$<
+
 
 ifeq ($(CONFIG_POLARSSL), yes)
 CFLAGS_com += -Iext/polarssl-1.3/include
@@ -805,6 +839,9 @@ SRCS += src/arch/ps3/ps3_main.c \
 	src/arch/ps3/ps3_threads.c \
 	src/arch/ps3/ps3_trap.c \
 	src/arch/ps3/ps3_vdec.c \
+	src/arch/ps3/ps3_hevc_spu.c \
+	src/arch/ps3/ps3_hevc.c \
+	src/arch/ps3/ps3_hevc_spu_bin.S \
 	src/arch/ps3/ps3_audio.c \
 	src/arch/ps3/ps3_tlsf.c \
 	src/networking/net_psl1ght.c \

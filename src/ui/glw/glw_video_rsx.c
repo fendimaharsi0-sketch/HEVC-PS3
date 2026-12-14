@@ -68,6 +68,12 @@ surface_reset(glw_video_t *gv, glw_video_surface_t *gvs)
 {
   int i;
 
+  if(gvs->gvs_ref_release != NULL) {
+    gvs->gvs_ref_release(gvs->gvs_ref_aux);
+    gvs->gvs_ref_release = NULL;
+    gvs->gvs_ref_aux = NULL;
+  }
+
   /* If surface has no valid RSX allocation, reset pointers and exit early */
   if(gvs->gvs_offset <= 0) {
     gvs->gvs_offset = 0;
@@ -272,7 +278,7 @@ glw_video_rsx_load_uniforms(glw_root_t *gr, glw_program_t *gp, void *args,
 static inline void
 rsx_bind_video_texture(gcmContextData *ctx, int unit, const gcmTexture *tex)
 {
-  if(unlikely(tex == NULL || tex->offset == 0))
+  if(unlikely(tex == NULL || (tex->offset == 0 && tex->location == GCM_LOCATION_RSX)))
     return;
 
   /* Ensure sufficient contiguous command buffer space (13 words) */
@@ -408,6 +414,11 @@ static void
 gv_surface_pixmap_release(glw_video_t *gv, glw_video_surface_t *gvs,
 			  struct glw_video_surface_queue *fromqueue)
 {
+  if(gvs->gvs_ref_release != NULL) {
+    gvs->gvs_ref_release(gvs->gvs_ref_aux);
+    gvs->gvs_ref_release = NULL;
+    gvs->gvs_ref_aux = NULL;
+  }
   TAILQ_REMOVE(fromqueue, gvs, gvs_link);
   TAILQ_INSERT_TAIL(&gv->gv_avail_queue, gvs, gvs_link);
   hts_cond_signal(&gv->gv_avail_queue_cond);
@@ -435,6 +446,13 @@ static const float cmatrix_SMPTE_240M[16] = {
  -0.973528,  0.328659, -1.116486, 1
 };
 
+static const float cmatrix_ITUR_BT_2020[16] = {
+  1.164400,  1.164400,  1.164400, 0,
+  0.000000, -0.187300,  2.141800, 0,
+  1.678700, -0.650400,  0.000000, 0,
+ -0.915689,  0.347458, -1.148146, 1
+};
+
 
 
 /**
@@ -456,6 +474,10 @@ gv_color_matrix_set(glw_video_t *gv, const struct frame_info *fi)
 
   case COLOR_SPACE_SMPTE_240M:
     f = cmatrix_SMPTE_240M;
+    break;
+
+  case COLOR_SPACE_BT_2020:
+    f = cmatrix_ITUR_BT_2020;
     break;
 
   default:
@@ -791,3 +813,63 @@ static glw_video_engine_t glw_video_rsxmem = {
 };
 
 GLW_REGISTER_GVE(glw_video_rsxmem);
+
+
+/**
+ * Zero-copy Cell mapped main-memory ('CELL' / GCM_LOCATION_CELL) delivery
+ * for Cell SPU video decoders (writes go directly to 1MB-aligned XDR RAM
+ * mapped to RSX via gcmMapMainMemory, bypassing PPU VRAM memcpy).
+ */
+static int
+cell_deliver(const frame_info_t *fi, glw_video_t *gv, glw_video_engine_t *gve)
+{
+  int hvec[3], wvec[3];
+  int i;
+  int hshift = 1, vshift = 1;
+  glw_video_surface_t *gvs;
+
+  wvec[0] = fi->fi_width;
+  wvec[1] = fi->fi_width >> hshift;
+  wvec[2] = fi->fi_width >> hshift;
+  hvec[0] = fi->fi_height >> fi->fi_interlaced;
+  hvec[1] = fi->fi_height >> (vshift + fi->fi_interlaced);
+  hvec[2] = fi->fi_height >> (vshift + fi->fi_interlaced);
+
+  glw_video_configure(gv, gve);
+  gv_color_matrix_set(gv, fi);
+
+  if((gvs = glw_video_get_surface(gv, NULL, NULL)) == NULL)
+    return -1;
+
+  surface_reset(gv, gvs);
+
+  gvs->gvs_offset      = 0;
+  gvs->gvs_size        = 0;
+  gvs->gvs_width[0]    = fi->fi_width;
+  gvs->gvs_height[0]   = fi->fi_height;
+  gvs->gvs_ref_release = fi->fi_ref_release;
+  gvs->gvs_ref_aux     = fi->fi_ref_aux;
+
+  for(i = 0; i < 3; i++) {
+    init_tex(&gvs->gvs_tex[i], fi->fi_u32[i], wvec[i], hvec[i], fi->fi_pitch[i]);
+    gvs->gvs_tex[i].location = GCM_LOCATION_CELL;
+  }
+
+  __asm__ volatile("sync" ::: "memory");
+
+  glw_video_put_surface(gv, gvs, fi->fi_pts, fi->fi_epoch,
+                        fi->fi_duration, 0, 0);
+  return 0;
+}
+
+static glw_video_engine_t glw_video_cellmem = {
+  .gve_type = 'CELL',
+  .gve_newframe = yuvp_newframe,
+  .gve_render = yuvp_render,
+  .gve_reset = yuvp_reset,
+  .gve_init = yuvp_init,
+  .gve_deliver = cell_deliver,
+  .gve_blackout = yuvp_blackout,
+};
+
+GLW_REGISTER_GVE(glw_video_cellmem);

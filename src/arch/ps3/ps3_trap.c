@@ -232,6 +232,12 @@ panic(const char *fmt, ...)
   int symoffset[64];
   int symlen[64];
 
+  char pbuf[256];
+  va_start(ap, fmt);
+  vsnprintf(pbuf, sizeof(pbuf), fmt, ap);
+  va_end(ap);
+  my_trace("PANIC: %s\n", pbuf);
+
   va_start(ap, fmt);
   tracev(0, TRACE_EMERG, "PANIC", fmt, ap);
   va_end(ap);

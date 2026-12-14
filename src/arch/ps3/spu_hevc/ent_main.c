@@ -1,0 +1,57 @@
+/*
+ * Cell SPU HEVC Entropy Decoder Worker Entry Point
+ *
+ * Copyright (C) 2026 Movian Next PS3 Project
+ */
+#include <stdint.h>
+#include <spu_intrinsics.h>
+#include <spu_mfcio.h>
+#include <sys/spu_event.h>
+#include <sys/spu_thread.h>
+
+#include "hevc_ent_job.h"
+#include "spu_dma.h"
+
+int hevc_spu_ent_run(const hevc_ent_job_t *j);
+
+static hevc_ent_job_t ls_ent_job __attribute__((aligned(128)));
+
+int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+{
+  (void)arg0;
+  (void)arg1;
+  (void)arg2;
+  (void)arg3;
+
+  for (;;) {
+    uint32_t hi = spu_read_in_mbox();
+    uint32_t lo = spu_read_in_mbox();
+    uint64_t job_ea = ((uint64_t)hi << 32) | (uint64_t)lo;
+
+    if (job_ea == 0ULL)
+      break;
+
+    spu_dma_get_sync(&ls_ent_job, job_ea, sizeof(ls_ent_job), SPU_DMA_TAG);
+    if (ls_ent_job.cmd == HEVC_ENT_CMD_STOP)
+      break;
+
+    uint32_t t0 = (uint32_t)spu_readch(SPU_RdDec);
+    uint32_t status = 0;
+    if (ls_ent_job.cmd == HEVC_ENT_CMD_FRAME) {
+      int rr = hevc_spu_ent_run(&ls_ent_job);
+      status = (rr < 0) ? (uint32_t)(-rr & 0xFFFF) : 0u;
+    } else {
+      status = 1u;
+    }
+    uint32_t t1 = (uint32_t)spu_readch(SPU_RdDec);
+
+    mfc_sync(0);
+    spu_dsync();
+    spu_thread_send_event(HEVC_ENT_EVENT_PORT,
+                          HEVC_ENT_ANSWER(ls_ent_job.seq, status),
+                          t0 - t1);
+  }
+
+  spu_thread_exit(0);
+  return 0;
+}

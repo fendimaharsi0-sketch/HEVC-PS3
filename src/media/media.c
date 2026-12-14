@@ -110,6 +110,8 @@ mp_create(const char *name, int flags)
 
   mp->mp_satisfied = -1;
   mp->mp_epoch = 1;
+  mp->mp_audio_clock = PTS_UNSET;
+  mp->mp_video_clock = PTS_UNSET;
 
   mp->mp_mb_pool = pool_create("packet headers",
 			       sizeof(media_buf_t),
@@ -612,6 +614,19 @@ mp_set_playstatus_by_hold_locked(media_pipe_t *mp, const char *msg)
 
   mp->mp_hold_gate = hold;
 
+  hts_mutex_lock(&mp->mp_clock_mutex);
+  if(hold) {
+    mp->mp_hold_start_avtime = arch_get_ts();
+  } else {
+    if(mp->mp_hold_start_avtime > 0 && mp->mp_audio_clock_avtime > 0) {
+      int64_t paused_us = arch_get_ts() - mp->mp_hold_start_avtime;
+      if(paused_us > 0)
+        mp->mp_audio_clock_avtime += paused_us;
+    }
+    mp->mp_hold_start_avtime = 0;
+  }
+  hts_mutex_unlock(&mp->mp_clock_mutex);
+
   int cmd = hold ? MB_CTRL_PAUSE : MB_CTRL_PLAY;
 
   if(mp->mp_flags & MP_VIDEO)
@@ -759,9 +774,13 @@ mp_configure(media_pipe_t *mp, int flags, int buffer_size, int64_t duration,
     mp->mp_buffer_limit = 1 * 1024 * 1024;
     break;
 
-  case MP_BUFFER_DEEP:
-    mp->mp_buffer_limit = video_settings.video_buffer_size * 1024 * 1024;
+  case MP_BUFFER_DEEP: {
+    int vb = video_settings.video_buffer_size;
+    if(gconf.max_video_buffer_size > 0 && vb > gconf.max_video_buffer_size)
+      vb = gconf.max_video_buffer_size;
+    mp->mp_buffer_limit = vb * 1024 * 1024;
     break;
+  }
   }
 
   prop_set_int(mp->mp_prop_buffer_limit, mp->mp_buffer_limit);

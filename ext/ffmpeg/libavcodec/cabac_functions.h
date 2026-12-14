@@ -141,25 +141,23 @@ av_unused av_noinline static int get_cabac_noinline(CABACContext *c, uint8_t * c
     return get_cabac_inline(c,state);
 }
 
-av_unused static int get_cabac(CABACContext *c, uint8_t * const state){
+av_unused static av_always_inline int get_cabac(CABACContext *c, uint8_t * const state){
     return get_cabac_inline(c,state);
 }
 
 #ifndef get_cabac_bypass
-av_unused static int get_cabac_bypass(CABACContext *c){
-    int range;
+av_unused static av_always_inline int get_cabac_bypass(CABACContext *c){
+    int range, mask;
     c->low += c->low;
 
     if(!(c->low & CABAC_MASK))
         refill(c);
 
     range= c->range<<(CABAC_BITS+1);
-    if(c->low < range){
-        return 0;
-    }else{
-        c->low -= range;
-        return 1;
-    }
+    c->low -= range;
+    mask = c->low >> 31;
+    c->low += range & mask;
+    return mask + 1;
 }
 #endif
 

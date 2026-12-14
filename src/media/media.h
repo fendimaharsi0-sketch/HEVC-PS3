@@ -140,6 +140,7 @@ typedef struct frame_info {
     COLOR_SPACE_BT_709,
     COLOR_SPACE_BT_601,
     COLOR_SPACE_SMPTE_240M,
+    COLOR_SPACE_BT_2020,
   } fi_color_space;
 
   void (*fi_ref_release)(void *aux);
@@ -236,6 +237,9 @@ typedef struct media_pipe {
   int64_t mp_audio_clock_avtime;
   int64_t mp_realtime_delta;
   int mp_audio_clock_epoch;
+  int64_t mp_video_clock;
+  int mp_video_clock_epoch;
+  int64_t mp_hold_start_avtime;
   int mp_avdelta;           // Audio vs video delta (µs)
   int mp_svdelta;           // Subtitle vs video delta (µs)
   int mp_auto_standby;

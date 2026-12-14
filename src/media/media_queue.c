@@ -225,9 +225,15 @@ mb_enqueue_with_events(media_pipe_t *mp, media_queue_t *mq, media_buf_t *mb)
 
     // Check if we are inside the realtime delay bounds
     if(mp->mp_buffer_delay < mp->mp_max_realtime_delay) {
+      unsigned int eff_limit = mp->mp_buffer_limit;
+      if(mp->mp_hold_flags & MP_HOLD_PAUSE) {
+        const unsigned int pause_min = 20 * 1024 * 1024;
+        if(eff_limit < pause_min)
+          eff_limit = pause_min;
+      }
 
       // Check if buffer is full
-      if(mp->mp_buffer_current + mb_buffered_size(mb) < mp->mp_buffer_limit)
+      if(mp->mp_buffer_current + mb_buffered_size(mb) < eff_limit)
 	break;
     }
 
@@ -327,7 +333,7 @@ mq_update_stats(media_pipe_t *mp, media_queue_t *mq, int force)
 {
   if(!force && --mp->mp_stats_update_limiter > 0)
     return;
-  mp->mp_stats_update_limiter = 100;
+  mp->mp_stats_update_limiter = (mp->mp_hold_flags & MP_HOLD_PAUSE) ? 10 : 100;
 
   int satisfied = mp->mp_eof ||
     mp->mp_buffer_current == 0 ||

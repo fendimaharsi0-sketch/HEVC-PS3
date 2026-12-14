@@ -14,17 +14,16 @@ vbox({
     });
 
     widget(image, {
-      source: $self.metadata.icon ?? ($self.url + "#cover");
+      hidden: select($self.metadata.icon, false, true);
+      source: $self.metadata.icon;
       style: "GridBackdrop";
-      $view.thumbError = isError();
     });
 
     widget(icon, {
       filterConstraintY: true;
-      hidden: !$view.thumbError;
+      hidden: select($self.metadata.icon, true, false);
       style: "GridItemIcon";
-      alpha: 0.7;
-      source: "skin://icons/ic_error_48px.svg";
+      source: "skin://icons/ic_movie_48px.svg";
     });
 
     widget(border, {

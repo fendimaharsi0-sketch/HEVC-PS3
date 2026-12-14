@@ -372,6 +372,32 @@ ps3_audio_deliver(audio_decoder_t *ad, int samples, int64_t pts, int epoch)
 }
 
 
+static void
+ps3_audio_pause(audio_decoder_t *ad)
+{
+  decoder_t *d = (decoder_t *)ad;
+  if(d->port_num != INVALID_PORT) {
+    audioPortStop(d->port_num);
+    sysEventQueueDrain(d->snd_queue);
+    if(d->config.audioDataStart && d->channels > 0 && d->audio_blocks > 0) {
+      memset((void *)(intptr_t)d->config.audioDataStart, 0,
+             (size_t)d->channels * AUDIO_BLOCK_SAMPLES * d->audio_blocks * sizeof(float));
+    }
+    d->write_ptr = -1;
+  }
+}
+
+static void
+ps3_audio_play(audio_decoder_t *ad)
+{
+  decoder_t *d = (decoder_t *)ad;
+  if(d->port_num != INVALID_PORT) {
+    sysEventQueueDrain(d->snd_queue);
+    d->write_ptr = -1;
+    audioPortStart(d->port_num);
+  }
+}
+
 /**
  *
  */
@@ -380,6 +406,8 @@ static audio_class_t ps3_audio_class = {
   .ac_init = ps3_audio_init,
   .ac_fini = ps3_audio_fini,
   .ac_reconfig = ps3_audio_reconfig,
+  .ac_pause = ps3_audio_pause,
+  .ac_play = ps3_audio_play,
   .ac_deliver_unlocked = ps3_audio_deliver,
 };
 

@@ -769,6 +769,43 @@ audio_decode_thread(void *aux)
     if(ctrl != NULL) {
       TAILQ_REMOVE(&mq->mq_q_ctrl, ctrl, mb_link);
       mb = ctrl;
+    } else if(ad->ad_paused) {
+      hts_mutex_lock(&mp->mp_clock_mutex);
+      int64_t vclk = mp->mp_video_clock;
+      int vep = mp->mp_video_clock_epoch;
+      int64_t hstart = mp->mp_hold_start_avtime;
+      hts_mutex_unlock(&mp->mp_clock_mutex);
+
+      if(vclk != PTS_UNSET && vep == mp->mp_epoch) {
+        const int64_t target_a = vclk - 40000;
+        if(ad->ad_pts != AV_NOPTS_VALUE && ad->ad_pts < target_a) {
+          if(ad->ad_fifo != NULL)
+            av_audio_fifo_reset(ad->ad_fifo);
+          ad->ad_pts = AV_NOPTS_VALUE;
+        }
+        int trimmed = 0;
+        while((data = TAILQ_FIRST(&mq->mq_q_data)) != NULL) {
+          int64_t ats = (data->mb_pts != PTS_UNSET) ? data->mb_pts : data->mb_dts;
+          if(data->mb_epoch != mp->mp_epoch || ats == PTS_UNSET || ats >= vclk - 20000)
+            break;
+          TAILQ_REMOVE(&mq->mq_q_data, data, mb_link);
+          mq->mq_packets_current--;
+          mp->mp_buffer_current -= mb_buffered_size(data);
+          hts_mutex_lock(&mp->mp_clock_mutex);
+          mp->mp_audio_clock = ats;
+          mp->mp_audio_clock_avtime = (hstart > 0) ? hstart : arch_get_avtime();
+          mp->mp_audio_clock_epoch = mp->mp_epoch;
+          hts_mutex_unlock(&mp->mp_clock_mutex);
+          media_buf_free_locked(mp, data);
+          trimmed = 1;
+        }
+        if(trimmed) {
+          mq_update_stats(mp, mq, 1);
+          hts_cond_signal(&mp->mp_backpressure);
+        }
+      }
+      hts_cond_wait(&mq->mq_avail, &mp->mp_mutex);
+      continue;
     } else if(data != NULL && avail < ad->ad_tile_size) {
       TAILQ_REMOVE(&mq->mq_q_data, data, mb_link);
       mp_check_underrun(mp);
@@ -851,6 +888,10 @@ audio_decode_thread(void *aux)
 	if(ac->ac_flush)
 	  ac->ac_flush(ad);
 	ad->ad_pts = AV_NOPTS_VALUE;
+
+	hts_mutex_lock(&mp->mp_clock_mutex);
+	mp->mp_audio_clock = PTS_UNSET;
+	hts_mutex_unlock(&mp->mp_clock_mutex);
 
 	if(mp->mp_seek_audio_done != NULL)
 	  mp->mp_seek_audio_done(mp);

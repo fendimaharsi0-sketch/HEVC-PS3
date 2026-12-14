@@ -431,6 +431,7 @@ video_player_loop(AVFormatContext *fctx, media_codec_t **cwvec,
 /**
  *
  */
+#if 0
 static seek_index_t *
 build_index(media_pipe_t *mp, AVFormatContext *fctx, const char *url)
 {
@@ -472,6 +473,7 @@ build_index(media_pipe_t *mp, AVFormatContext *fctx, const char *url)
   }
   return si;
 }
+#endif
 
 /**
  *
@@ -481,8 +483,6 @@ build_chapters(media_pipe_t *mp, AVFormatContext *fctx, const char *url)
 {
   if(fctx->nb_chapters == 0)
     return NULL;
-
-  char buf[URL_MAX];
 
   int items = fctx->nb_chapters;
 
@@ -513,9 +513,6 @@ build_chapters(media_pipe_t *mp, AVFormatContext *fctx, const char *url)
     double end   = av_rescale_q(avc->end, avc->time_base, AV_TIME_BASE_Q);
 
     item->si_start = start / 1000000.0;
-
-    snprintf(buf, sizeof(buf), "%s#%d", url, (int)item->si_start);
-    prop_set(p, "image", PROP_SET_STRING, buf);
 
     prop_set_float(prop_create(p, "timestamp"), item->si_start);
     prop_set_float(prop_create(p, "end"), end / 1000000.0);
@@ -956,7 +953,10 @@ be_file_playvideo_fh(const char *url, media_pipe_t *mp,
       case AVMEDIA_TYPE_VIDEO:
 	if(mp->mp_video.mq_stream == -1) {
 	  mp->mp_video.mq_stream = i;
-          if(par->codec_id == AV_CODEC_ID_AV1 ||
+          if(par->codec_id == AV_CODEC_ID_HEVC && cwvec[i]->mc_accelerated) {
+            notify_add(mp->mp_prop_notifications, NOTIFY_INFO, NULL, 6,
+                       _("Cell-H265: SPU + AltiVec + RSX acceleration active"));
+          } else if(par->codec_id == AV_CODEC_ID_AV1 ||
              par->codec_id == AV_CODEC_ID_HEVC ||
              par->codec_id == AV_CODEC_ID_VP9 ||
              par->codec_id == AV_CODEC_ID_VP8) {
@@ -1036,8 +1036,10 @@ be_file_playvideo_fh(const char *url, media_pipe_t *mp,
    */
   if(has_video_stream && mp->mp_video.mq_stream != -1) {
     int vcodec_id = fctx->streams[mp->mp_video.mq_stream]->codecpar->codec_id;
-    if(vcodec_id == AV_CODEC_ID_HEVC || vcodec_id == AV_CODEC_ID_AV1 ||
-       vcodec_id == AV_CODEC_ID_VP9 || vcodec_id == AV_CODEC_ID_VP8) {
+    media_codec_t *vcw = cwvec[mp->mp_video.mq_stream];
+    if((vcw == NULL || !vcw->mc_accelerated) &&
+       (vcodec_id == AV_CODEC_ID_HEVC || vcodec_id == AV_CODEC_ID_AV1 ||
+        vcodec_id == AV_CODEC_ID_VP9 || vcodec_id == AV_CODEC_ID_VP8)) {
       const char *cname = (vcodec_id == AV_CODEC_ID_HEVC) ? "H.265 / HEVC" :
                           (vcodec_id == AV_CODEC_ID_AV1)  ? "AV1" :
                           (vcodec_id == AV_CODEC_ID_VP8)  ? "VP8" : "VP9";
@@ -1087,7 +1089,7 @@ be_file_playvideo_fh(const char *url, media_pipe_t *mp,
   // Start it
   mp_configure(mp, flags, MP_BUFFER_DEEP, fctx->duration, "video");
 
-  seek_index_t *si = build_index(mp, fctx, url);
+  seek_index_t *si = NULL;
   seek_index_t *ci = build_chapters(mp, fctx, url);
 
   playinfo_register_play(va.canonical_url, 0);

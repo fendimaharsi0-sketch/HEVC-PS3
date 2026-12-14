@@ -50,6 +50,31 @@
 #include "libavcodec/hwaccel_internal.h"
 #include "libavcodec/hwconfig.h"
 #include "libavcodec/internal.h"
+#include "ps3_hevc_hooks.h"
+
+typedef struct {
+    uint64_t intra_tb;
+    uint64_t mc_tb;
+    uint64_t mc_px_tb;
+    uint64_t tu_tb;
+    uint64_t tx_tb;
+    uint64_t ctu_tb;
+    uint32_t mc_w_cnt;
+    uint32_t _pad;
+} ff_hevc_ppc_prof_t;
+
+ff_hevc_ppc_prof_t ff_hevc_ppc_prof = { 0 };
+
+static av_always_inline uint64_t hevc_read_tb(void)
+{
+#if defined(__powerpc64__) || defined(__PPU__)
+    uint64_t ret;
+    __asm__ volatile ("mftb %0" : "=r"(ret));
+    return ret;
+#else
+    return 0;
+#endif
+}
 #include "libavcodec/profiles.h"
 #include "libavcodec/progressframe.h"
 #include "libavcodec/thread.h"
@@ -1284,6 +1309,799 @@ static int hls_cross_component_pred(HEVCLocalContext *lc, int idx)
     return 0;
 }
 
+int ff_ps3_rec_append_grow(HEVCContext *s, const void *data, unsigned int bytes)
+{
+    unsigned int need = s->ps3_rec_pos + bytes;
+    if (need > s->ps3_rec_cap) {
+        unsigned int ncap = s->ps3_rec_cap ? s->ps3_rec_cap * 2u : (1u << 20);
+        while (ncap < need)
+            ncap *= 2u;
+        uint8_t *nb = av_realloc(s->ps3_rec_buf, ncap);
+        if (!nb) {
+            s->ps3_rec_active = 0;
+            s->ps3_dbg_verify_run = 0;
+            return -1;
+        }
+        s->ps3_rec_buf = nb;
+        s->ps3_rec_cap = ncap;
+        s->ps3_rec_buf_bank[s->ps3_async_bank] = nb;
+        s->ps3_rec_cap_bank[s->ps3_async_bank] = ncap;
+    }
+    memcpy(s->ps3_rec_buf + s->ps3_rec_pos, data, bytes);
+    s->ps3_rec_pos = need;
+    return 0;
+}
+
+static uint8_t ps3_reg_ref(HEVCContext *s, const AVFrame *f)
+{
+    PS3HevcReconHdr *hdr = (PS3HevcReconHdr *)s->ps3_recon_hdr;
+    if (!f || f == s->cur_frame->f) {
+        s->ps3_rec_active = 0;
+        s->ps3_dbg_verify_run = 0;
+        return 0;
+    }
+    for (uint32_t i = 0; i < hdr->num_refs; i++) {
+        if (s->ps3_ref_frames[i] == f)
+            return (uint8_t)i;
+    }
+    if (hdr->num_refs >= PS3_REC_MAX_REFS) {
+        s->ps3_rec_active = 0;
+        s->ps3_dbg_verify_run = 0;
+        return 0;
+    }
+    uint32_t idx = hdr->num_refs++;
+    s->ps3_ref_frames[idx] = f;
+    for (int c = 0; c < 3; c++) {
+        hdr->ref_ea[idx][c] = (uint64_t)(uintptr_t)f->data[c];
+        hdr->ref_ls[idx][c] = (int32_t)f->linesize[c];
+    }
+    return (uint8_t)idx;
+}
+
+static void ps3_do_intra_pred(HEVCLocalContext *lc, const HEVCPPS *pps,
+                              int x0, int y0, int log2_size, int c_idx)
+{
+    HEVCContext *const s = (HEVCContext *)lc->parent;
+    if (s->ps3_rec_active) {
+        const HEVCSPS *const sps = pps->sps;
+        int hshift = sps->hshift[c_idx];
+        int vshift = sps->vshift[c_idx];
+        int size = 1 << log2_size;
+        int size_in_luma_h = size << hshift;
+        int size_in_luma_v = size << vshift;
+        int size_in_tbs_h  = size_in_luma_h >> sps->log2_min_tb_size;
+        int size_in_tbs_v  = size_in_luma_v >> sps->log2_min_tb_size;
+        int x_tb = (x0 >> sps->log2_min_tb_size) & sps->tb_mask;
+        int y_tb = (y0 >> sps->log2_min_tb_size) & sps->tb_mask;
+        int spin = c_idx && !size_in_tbs_v && ((2 * y0) & (1 << sps->log2_min_tb_size));
+        int cur_tb_addr = pps->min_tb_addr_zs[y_tb * (sps->tb_mask + 2) + x_tb];
+        int cand_bl = lc->na.cand_bottom_left &&
+                      cur_tb_addr > pps->min_tb_addr_zs[((y_tb + size_in_tbs_v + spin) & sps->tb_mask) * (sps->tb_mask + 2) + (x_tb - 1)];
+        int cand_ur = lc->na.cand_up_right && !spin &&
+                      cur_tb_addr > pps->min_tb_addr_zs[(y_tb - 1) * (sps->tb_mask + 2) + ((x_tb + size_in_tbs_h) & sps->tb_mask)];
+        int bl_sz = (FFMIN(y0 + 2 * size_in_luma_v, sps->height) - (y0 + size_in_luma_v)) >> vshift;
+        int tr_sz = (FFMIN(x0 + 2 * size_in_luma_h, sps->width)  - (x0 + size_in_luma_h)) >> hshift;
+
+        PS3HevcRecIntra in;
+        in.op      = PS3_REC_OP_INTRA;
+        in.c_idx   = (uint8_t)c_idx;
+        in.x0      = (uint8_t)((x0 - s->ps3_cur_x_ctb) >> hshift);
+        in.y0      = (uint8_t)((y0 - s->ps3_cur_y_ctb) >> vshift);
+        in.log2_sz = (uint8_t)log2_size;
+        in.mode    = (uint8_t)(c_idx ? lc->tu.intra_pred_mode_c : lc->tu.intra_pred_mode);
+        in.cand_mask = (uint8_t)((lc->na.cand_left    ? 1 : 0) |
+                                 (lc->na.cand_up      ? 2 : 0) |
+                                 (lc->na.cand_up_left ? 4 : 0) |
+                                 (cand_bl             ? 8 : 0) |
+                                 (cand_ur             ? 16 : 0));
+        in.pad     = 0;
+        in.bl_size = (uint16_t)(bl_sz > 0 ? bl_sz : 0);
+        in.tr_size = (uint16_t)(tr_sz > 0 ? tr_sz : 0);
+        ff_ps3_rec_append(s, &in, sizeof(in));
+        if (!s->ps3_dbg_verify_run)
+            return;
+    }
+    s->hpc.intra_pred[log2_size - 2](lc, pps, x0, y0, c_idx);
+}
+
+static av_printf_format(2, 3) void ps3_vprintf(AVCodecContext *avctx, const char *fmt, ...);
+
+static void ps3_recon_slice_begin(HEVCContext *s, const HEVCLayerContext *l,
+                                  const HEVCPPS *pps, const HEVCSPS *sps)
+{
+    (void)l;
+    if (s->sh.first_slice_in_pic_flag || !s->ps3_rec_started) {
+        s->ps3_rec_started   = 1;
+        s->ps3_rec_pos       = 0;
+        s->ps3_cur_slice_idx = 0;
+
+        int ok = (s->ps3_recon_cb != NULL &&
+                  !s->avctx->hwaccel &&
+                  s->avctx->active_thread_type == 0 &&
+                  (sps->bit_depth == 8 || sps->bit_depth == 10) &&
+                  sps->chroma_format_idc == 1 &&
+                  !pps->tiles_enabled_flag &&
+                  !pps->constrained_intra_pred_flag &&
+                  !pps->cross_component_prediction_enabled_flag &&
+                  sps->ctb_width <= 128 && sps->width <= 4096 && sps->height <= 2304 &&
+                  sps->log2_ctb_size >= 4 && sps->log2_ctb_size <= 6);
+        if (!s->ps3_stream_logged) {
+            s->ps3_stream_logged = 1;
+            ps3_vprintf(s->avctx, "[STREAM] %dx%d bd=%d ctb=%d wpp=%d tiles=%dx%d entry=%u",
+                        sps->width, sps->height, sps->bit_depth, 1 << sps->log2_ctb_size,
+                        pps->entropy_coding_sync_enabled_flag,
+                        pps->num_tile_columns, pps->num_tile_rows,
+                        s->sh.num_entry_point_offsets);
+        }
+        if (ok) {
+            int bank = s->ps3_async_bank ^ 1;
+            s->ps3_async_bank = bank;
+            s->ps3_rec_buf     = s->ps3_rec_buf_bank[bank];
+            s->ps3_rec_cap     = s->ps3_rec_cap_bank[bank];
+            s->ps3_ctu_tab     = s->ps3_ctu_tab_bank[bank];
+            s->ps3_ctu_tab_cap = s->ps3_ctu_tab_cap_bank[bank];
+            s->ps3_recon_hdr   = s->ps3_recon_hdr_bank[bank];
+
+            unsigned int ctb_total = (unsigned int)sps->ctb_width * (unsigned int)sps->ctb_height;
+            if (s->ps3_ctu_tab_cap < ctb_total) {
+                av_freep(&s->ps3_ctu_tab);
+                s->ps3_ctu_tab = av_calloc(ctb_total, sizeof(PS3HevcCtuEntry));
+                if (!s->ps3_ctu_tab) ok = 0;
+                else s->ps3_ctu_tab_cap = ctb_total;
+                s->ps3_ctu_tab_bank[bank]     = s->ps3_ctu_tab;
+                s->ps3_ctu_tab_cap_bank[bank] = s->ps3_ctu_tab_cap;
+            } else {
+                memset(s->ps3_ctu_tab, 0, ctb_total * sizeof(PS3HevcCtuEntry));
+            }
+            if (ok && !s->ps3_recon_hdr) {
+                s->ps3_recon_hdr = av_mallocz(sizeof(PS3HevcReconHdr));
+                if (!s->ps3_recon_hdr) ok = 0;
+                s->ps3_recon_hdr_bank[bank] = s->ps3_recon_hdr;
+            }
+            if (ok && !s->ps3_rec_buf) {
+                unsigned int init_cap = 1u << 20;
+                s->ps3_rec_buf = av_malloc(init_cap);
+                if (!s->ps3_rec_buf) ok = 0;
+                else s->ps3_rec_cap = init_cap;
+                s->ps3_rec_buf_bank[bank] = s->ps3_rec_buf;
+                s->ps3_rec_cap_bank[bank] = s->ps3_rec_cap;
+            }
+            if (ok) {
+                PS3HevcReconHdr *hdr = (PS3HevcReconHdr *)s->ps3_recon_hdr;
+                memset(hdr, 0, sizeof(*hdr));
+                hdr->intra_smoothing_disabled = (uint32_t)sps->intra_smoothing_disabled;
+                hdr->strong_intra_smoothing   = (uint32_t)sps->strong_intra_smoothing_enabled;
+            }
+        }
+        if (!ok && s->ps3_recon_cb)
+            s->ps3_recon_cb(s->ps3_recon_opaque, NULL);
+        s->ps3_rec_active = ok;
+        s->ps3_dbg_verify_run = (ok && s->ps3_dbg_verify < 3);
+    } else if (s->ps3_rec_active) {
+        s->ps3_cur_slice_idx++;
+    }
+
+    if (s->ps3_rec_active) {
+        PS3HevcReconHdr *hdr = (PS3HevcReconHdr *)s->ps3_recon_hdr;
+        int si = s->ps3_cur_slice_idx;
+        if (si >= PS3_REC_MAX_SLICE_WP) {
+            s->ps3_rec_active = 0;
+            s->ps3_dbg_verify_run = 0;
+            return;
+        }
+        if ((uint32_t)(si + 1) > hdr->num_slices)
+            hdr->num_slices = (uint32_t)(si + 1);
+        PS3HevcSliceWp *wp = &hdr->wp[si];
+        wp->luma_log2_denom   = s->sh.luma_log2_weight_denom;
+        wp->chroma_log2_denom = s->sh.chroma_log2_weight_denom;
+        for (int r = 0; r < 16; r++) {
+            wp->luma_weight[0][r]    = (int16_t)s->sh.luma_weight_l0[r];
+            wp->luma_weight[1][r]    = (int16_t)s->sh.luma_weight_l1[r];
+            wp->luma_offset[0][r]    = (int16_t)s->sh.luma_offset_l0[r];
+            wp->luma_offset[1][r]    = (int16_t)s->sh.luma_offset_l1[r];
+            wp->chroma_weight[0][r][0] = (int16_t)s->sh.chroma_weight_l0[r][0];
+            wp->chroma_weight[0][r][1] = (int16_t)s->sh.chroma_weight_l0[r][1];
+            wp->chroma_weight[1][r][0] = (int16_t)s->sh.chroma_weight_l1[r][0];
+            wp->chroma_weight[1][r][1] = (int16_t)s->sh.chroma_weight_l1[r][1];
+            wp->chroma_offset[0][r][0] = (int16_t)s->sh.chroma_offset_l0[r][0];
+            wp->chroma_offset[0][r][1] = (int16_t)s->sh.chroma_offset_l0[r][1];
+            wp->chroma_offset[1][r][0] = (int16_t)s->sh.chroma_offset_l1[r][0];
+            wp->chroma_offset[1][r][1] = (int16_t)s->sh.chroma_offset_l1[r][1];
+        }
+    }
+}
+
+typedef struct PS3VerifyChk {
+    uint64_t sum;
+    uint64_t x;
+} PS3VerifyChk;
+
+static void ps3_verify_plane_ctus(const AVFrame *f, int plane,
+                                  int w, int h, int ctb_w, int ctb_h, int ctb_sz,
+                                  int bpp, PS3VerifyChk *out)
+{
+    const uint8_t *base = f->data[plane];
+    const int ls = f->linesize[plane];
+    for (int cy = 0; cy < ctb_h; cy++) {
+        int y0 = cy * ctb_sz;
+        int y1 = FFMIN(y0 + ctb_sz, h);
+        for (int cx = 0; cx < ctb_w; cx++) {
+            int x0 = cx * ctb_sz;
+            int x1 = FFMIN(x0 + ctb_sz, w);
+            uint64_t sum = 0, x = 0x9e3779b97f4a7c15ULL;
+            for (int y = y0; y < y1; y++) {
+                const uint8_t *row = base + (ptrdiff_t)y * ls;
+                if (bpp == 1) {
+                    for (int xx = x0; xx < x1; xx++) {
+                        uint64_t v = row[xx];
+                        sum += v;
+                        x ^= (v + 0x9e3779b97f4a7c15ULL + (x << 6) + (x >> 2));
+                    }
+                } else {
+                    const uint16_t *r16 = (const uint16_t *)(const void *)row;
+                    for (int xx = x0; xx < x1; xx++) {
+                        uint64_t v = r16[xx];
+                        sum += v;
+                        x ^= (v + 0x9e3779b97f4a7c15ULL + (x << 6) + (x >> 2));
+                    }
+                }
+            }
+            out[cy * ctb_w + cx].sum = sum;
+            out[cy * ctb_w + cx].x   = x;
+        }
+    }
+}
+
+static void (*ps3_verify_log_cb)(const char *msg);
+
+static av_printf_format(2, 3) void ps3_vprintf(AVCodecContext *avctx, const char *fmt, ...)
+{
+    char buf[384];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+        buf[--len] = '\0';
+    if (ps3_verify_log_cb)
+        ps3_verify_log_cb(buf);
+    else
+        av_log(avctx, AV_LOG_WARNING, "%s\n", buf);
+}
+
+static void ps3_dump_ctu_ops(AVCodecContext *avctx, const uint8_t *buf, uint32_t bytes, uint32_t cx, uint32_t cy)
+{
+    uint32_t pos = 0;
+    int n = 0;
+    while (pos < bytes && n < 12) {
+        uint8_t op = buf[pos];
+        if (op == PS3_REC_OP_END) break;
+        if (op == PS3_REC_OP_INTER && pos + sizeof(PS3HevcRecInter) <= bytes) {
+            const PS3HevcRecInter *r = (const PS3HevcRecInter *)(buf + pos);
+            ps3_vprintf(avctx,
+                   "[VERIFY]   ctu(%u,%u) op[%d]=INTER fl=0x%02x r=(%u,%u) xy=(%u,%u) wh=(%u,%u) mv0=(%d,%d) mv1=(%d,%d) ridx=(%u,%u)",
+                   cx, cy, n, r->flags, r->ref0, r->ref1, r->x0, r->y0, r->w, r->h,
+                   r->mv0x, r->mv0y, r->mv1x, r->mv1y, r->ref_idx0, r->ref_idx1);
+            pos += (uint32_t)sizeof(*r);
+        } else if (op == PS3_REC_OP_INTRA && pos + sizeof(PS3HevcRecIntra) <= bytes) {
+            const PS3HevcRecIntra *in = (const PS3HevcRecIntra *)(buf + pos);
+            ps3_vprintf(avctx,
+                   "[VERIFY]   ctu(%u,%u) op[%d]=INTRA c=%u xy=(%u,%u) l2=%u mode=%u cm=0x%02x tr=%u bl=%u",
+                   cx, cy, n, in->c_idx, in->x0, in->y0, in->log2_sz, in->mode, in->cand_mask, in->tr_size, in->bl_size);
+            pos += (uint32_t)sizeof(*in);
+        } else if (op == PS3_REC_OP_TU && pos + sizeof(PS3HevcRecTu) <= bytes) {
+            const PS3HevcRecTu *tu = (const PS3HevcRecTu *)(buf + pos);
+            ps3_vprintf(avctx,
+                   "[VERIFY]   ctu(%u,%u) op[%d]=TU c=%u xy=(%u,%u) l2=%u kind=%u clim=%u nz=%u rdpcm=%u",
+                   cx, cy, n, tu->c_idx, tu->x0, tu->y0, tu->log2_sz, tu->kind, tu->col_limit, tu->nz_rows, tu->rdpcm_mode);
+            pos += (uint32_t)sizeof(*tu) + (uint32_t)tu->nz_rows * (1u << tu->log2_sz) * 2u;
+        } else if (op == PS3_REC_OP_PCM && pos + sizeof(PS3HevcRecPcm) <= bytes) {
+            const PS3HevcRecPcm *pcm = (const PS3HevcRecPcm *)(buf + pos);
+            ps3_vprintf(avctx,
+                   "[VERIFY]   ctu(%u,%u) op[%d]=PCM xy=(%u,%u) l2=%u",
+                   cx, cy, n, pcm->x0, pcm->y0, pcm->log2_cb);
+            pos += (uint32_t)sizeof(*pcm);
+            break;
+        } else {
+            break;
+        }
+        n++;
+    }
+}
+
+typedef struct PS3EntMvf {
+    int16_t mv[2][2];
+    int8_t  ref_idx0;
+    int8_t  ref_idx1;
+    int8_t  pred_flag;
+    uint8_t pad;
+} PS3EntMvf;
+
+static int ps3_is_single_vcl_au(const HEVCContext *s, const H2645NAL **out_nal)
+{
+    int vcl_cnt = 0;
+    const H2645NAL *found = NULL;
+    for (int i = 0; i < s->pkt.nb_nals; i++) {
+        if (s->pkt.nals[i].type < 32) {
+            vcl_cnt++;
+            found = &s->pkt.nals[i];
+        }
+    }
+    if (out_nal)
+        *out_nal = found;
+    return (vcl_cnt == 1);
+}
+
+static void ps3_ensure_col16_from_tab(HEVCFrame *col, const HEVCSPS *sps)
+{
+    if (!col || col->ps3_mv_col16 || !col->tab_mvf || !sps || sps->log2_ctb_size < 4)
+        return;
+    int ctb16 = 1 << (sps->log2_ctb_size - 4);
+    int w16   = sps->ctb_width * ctb16;
+    int h16   = sps->ctb_height * ctb16;
+    unsigned int need = (unsigned int)w16 * (unsigned int)h16;
+    PS3EntMvf *dst = av_calloc(need, sizeof(PS3EntMvf));
+    if (!dst)
+        return;
+    int shift = 4 - (int)sps->log2_min_pu_size;
+    for (int y16 = 0; y16 < h16; y16++) {
+        int py = y16 << shift;
+        if (py >= sps->min_pu_height)
+            py = sps->min_pu_height - 1;
+        for (int x16 = 0; x16 < w16; x16++) {
+            int px = x16 << shift;
+            if (px >= sps->min_pu_width)
+                px = sps->min_pu_width - 1;
+            const MvField *src = &col->tab_mvf[py * sps->min_pu_width + px];
+            PS3EntMvf *d = &dst[y16 * w16 + x16];
+            d->mv[0][0]  = src->mv[0].x;
+            d->mv[0][1]  = src->mv[0].y;
+            d->mv[1][0]  = src->mv[1].x;
+            d->mv[1][1]  = src->mv[1].y;
+            d->ref_idx0  = src->ref_idx[0];
+            d->ref_idx1  = src->ref_idx[1];
+            d->pred_flag = src->pred_flag;
+            d->pad       = 0;
+        }
+    }
+    col->ps3_mv_col16     = dst;
+    col->ps3_mv_col16_cap = need;
+}
+
+static int ps3_dispatch_spu_ent(HEVCContext *s, const HEVCLayerContext *l,
+                                const HEVCPPS *pps, const HEVCSPS *sps,
+                                const H2645NAL *nal)
+{
+    if (!s->ps3_rec_active || !s->ps3_ent_cb || !nal || !pps || !sps || !l || !l->cur_frame)
+        return -1;
+    if (!s->sh.first_slice_in_pic_flag || s->sh.dependent_slice_segment_flag)
+        return -1;
+    if (pps->tiles_enabled_flag || pps->cross_component_prediction_enabled_flag ||
+        pps->pps_scc_extension_flag || pps->colour_mapping_enabled_flag ||
+        sps->extended_precision_processing || sps->curr_pic_ref_enabled ||
+        sps->palette_mode_enabled)
+        return -1;
+    if (sps->width > 2048 || sps->ctb_width > 64 || sps->ctb_height > 64 ||
+        sps->log2_ctb_size < 4 || sps->log2_ctb_size > 6)
+        return -1;
+    if ((int)s->sh.data_offset >= nal->size || s->sh.num_entry_point_offsets >= 512)
+        return -1;
+
+    int is_wpp = (pps->entropy_coding_sync_enabled_flag && s->sh.num_entry_point_offsets > 0);
+    if (pps->entropy_coding_sync_enabled_flag && s->sh.num_entry_point_offsets == 0)
+        return -1;
+
+    PS3HevcEntEntry entries[512];
+    const uint8_t *nal_ptr = nal->data + s->sh.data_offset;
+    uint32_t nal_bytes = (uint32_t)(nal->size - (int)s->sh.data_offset);
+    if (is_wpp) {
+        int offset = (int)s->sh.data_offset;
+        int off_prev = offset;
+        int j, cmpt = 0, startheader;
+        for (j = 0, cmpt = 0, startheader = offset + (int)s->sh.entry_point_offset[0]; j < nal->skipped_bytes; j++) {
+            if (nal->skipped_bytes_pos[j] >= offset && nal->skipped_bytes_pos[j] < startheader) {
+                startheader--;
+                cmpt++;
+            }
+        }
+        entries[0].off = 0;
+        for (int i = 1; i < s->sh.num_entry_point_offsets; i++) {
+            offset += (int)s->sh.entry_point_offset[i - 1] - cmpt;
+            if (offset > nal->size || offset < off_prev)
+                return -1;
+            for (j = 0, cmpt = 0, startheader = offset + (int)s->sh.entry_point_offset[i]; j < nal->skipped_bytes; j++) {
+                if (nal->skipped_bytes_pos[j] >= offset && nal->skipped_bytes_pos[j] < startheader) {
+                    startheader--;
+                    cmpt++;
+                }
+            }
+            entries[i - 1].size = (uint32_t)(offset - off_prev);
+            entries[i].off      = (uint32_t)(offset - (int)s->sh.data_offset);
+            off_prev = offset;
+        }
+        offset += (int)s->sh.entry_point_offset[s->sh.num_entry_point_offsets - 1] - cmpt;
+        if (offset > nal->size || offset < off_prev)
+            return -1;
+        entries[s->sh.num_entry_point_offsets - 1].size = (uint32_t)(offset - off_prev);
+        entries[s->sh.num_entry_point_offsets].off  = (uint32_t)(offset - (int)s->sh.data_offset);
+        entries[s->sh.num_entry_point_offsets].size = (uint32_t)(nal->size - offset);
+    }
+
+    int bank = s->ps3_async_bank;
+    unsigned int ctb_total = (unsigned int)sps->ctb_width * (unsigned int)sps->ctb_height;
+    uint32_t rec_row_stride = (sps->ctb_width == 1) ? 16384u : (uint32_t)sps->ctb_width * 12288u;
+    size_t need_rec = (size_t)sps->ctb_height * (size_t)rec_row_stride + 64u;
+    if (s->ps3_rec_cap < need_rec || ((uintptr_t)s->ps3_rec_buf & 15u) != 0u) {
+        av_freep(&s->ps3_rec_buf);
+        uint8_t *nb = av_malloc(need_rec);
+        if (!nb || ((uintptr_t)nb & 15u) != 0u) {
+            av_free(nb);
+            s->ps3_rec_cap = 0;
+            s->ps3_rec_buf_bank[bank] = NULL;
+            s->ps3_rec_cap_bank[bank] = 0;
+            return -1;
+        }
+        s->ps3_rec_buf            = nb;
+        s->ps3_rec_cap            = (unsigned int)need_rec;
+        s->ps3_rec_buf_bank[bank] = nb;
+        s->ps3_rec_cap_bank[bank] = (unsigned int)need_rec;
+    }
+
+    if (s->ps3_ctb_cap < ctb_total) {
+        av_freep(&s->ps3_db_ctbs);
+        av_freep(&s->ps3_sao_ctbs);
+        s->ps3_db_ctbs  = av_mallocz((size_t)ctb_total * sizeof(PS3HevcDeblockCtb));
+        s->ps3_sao_ctbs = av_mallocz((size_t)ctb_total * sizeof(PS3HevcSaoCtb));
+        if (!s->ps3_db_ctbs || !s->ps3_sao_ctbs) {
+            av_freep(&s->ps3_db_ctbs);
+            av_freep(&s->ps3_sao_ctbs);
+            s->ps3_ctb_cap = 0;
+            return -1;
+        }
+        s->ps3_ctb_cap = ctb_total;
+    }
+
+    PS3HevcReconHdr *hdr = (PS3HevcReconHdr *)s->ps3_recon_hdr;
+    uint32_t saved_num_refs = hdr->num_refs;
+    const AVFrame *saved_refs[PS3_REC_MAX_REFS];
+    memcpy(saved_refs, s->ps3_ref_frames, sizeof(saved_refs));
+    unsigned int saved_rec_pos = s->ps3_rec_pos;
+    hdr->num_refs = 0;
+
+    PS3HevcEntDesc desc;
+    memset(&desc, 0, sizeof(desc));
+
+    if (s->sh.slice_type != HEVC_SLICE_I) {
+        int nlists = (s->sh.slice_type == HEVC_SLICE_B) ? 2 : 1;
+        for (int lx = 0; lx < nlists; lx++) {
+            const RefPicList *rp = &s->cur_frame->refPicList[lx];
+            int nb = rp->nb_refs;
+            if (nb > 16) nb = 16;
+            desc.rpl[lx].nb_refs = (uint8_t)nb;
+            for (int r = 0; r < nb; r++) {
+                HEVCFrame *rf = rp->ref[r];
+                if (!rf || !rf->f) {
+                    hdr->num_refs = saved_num_refs;
+                    memcpy(s->ps3_ref_frames, saved_refs, sizeof(saved_refs));
+                    return -1;
+                }
+                desc.rpl[lx].list[r]  = rp->list[r];
+                desc.rpl[lx].is_lt[r] = rp->isLongTerm[r];
+                desc.rpl[lx].slot[r]  = ps3_reg_ref(s, rf->f);
+                if (!s->ps3_rec_active)
+                    return -1;
+            }
+        }
+    }
+
+    int is_ref = !ff_hevc_nal_is_nonref(s->nal_unit_type);
+    if (is_ref) {
+        int ctb16 = 1 << (sps->log2_ctb_size - 4);
+        unsigned int need16 = (unsigned int)(sps->ctb_width * ctb16) * (unsigned int)(sps->ctb_height * ctb16);
+        if (l->cur_frame->ps3_mv_col16_cap < need16 || !l->cur_frame->ps3_mv_col16) {
+            av_freep(&l->cur_frame->ps3_mv_col16);
+            l->cur_frame->ps3_mv_col16 = av_mallocz((size_t)need16 * sizeof(PS3EntMvf));
+            if (!l->cur_frame->ps3_mv_col16) {
+                l->cur_frame->ps3_mv_col16_cap = 0;
+                hdr->num_refs = saved_num_refs;
+                memcpy(s->ps3_ref_frames, saved_refs, sizeof(saved_refs));
+                return -1;
+            }
+            l->cur_frame->ps3_mv_col16_cap = need16;
+        } else {
+            memset(l->cur_frame->ps3_mv_col16, 0, need16 * sizeof(PS3EntMvf));
+        }
+    }
+
+    if (s->sh.slice_temporal_mvp_enabled_flag && s->collocated_ref) {
+        HEVCFrame *col = s->collocated_ref;
+        ps3_ensure_col16_from_tab(col, sps);
+        if (col->ps3_mv_col16 && col->rpl_tab && col->rpl_tab[0]) {
+            desc.has_colocated_ref = 1;
+            desc.col_poc           = col->poc;
+            desc.mv_col16_in       = col->ps3_mv_col16;
+            for (int lx = 0; lx < 2; lx++) {
+                const RefPicList *crp = &col->rpl_tab[0]->refPicList[lx];
+                int nb = crp->nb_refs;
+                if (nb > 16) nb = 16;
+                desc.col_rpl[lx].nb_refs = (uint8_t)nb;
+                for (int r = 0; r < nb; r++) {
+                    desc.col_rpl[lx].list[r]  = crp->list[r];
+                    desc.col_rpl[lx].is_lt[r] = crp->isLongTerm[r];
+                }
+            }
+        }
+    }
+
+    PS3HevcEntSl sl_tmp;
+    if (sps->scaling_list_enabled) {
+        const ScalingList *src_sl = pps->scaling_list_data_present_flag ? &pps->scaling_list : &sps->scaling_list;
+        memcpy(sl_tmp.sl, src_sl->sl, sizeof(sl_tmp.sl));
+        memcpy(sl_tmp.sl_dc, src_sl->sl_dc, sizeof(sl_tmp.sl_dc));
+        memset(sl_tmp.pad, 0, sizeof(sl_tmp.pad));
+        desc.sl = &sl_tmp;
+    }
+
+    desc.width                             = (uint32_t)sps->width;
+    desc.height                            = (uint32_t)sps->height;
+    desc.ctb_width                         = (uint32_t)sps->ctb_width;
+    desc.ctb_height                        = (uint32_t)sps->ctb_height;
+    desc.log2_ctb_size                     = (uint32_t)sps->log2_ctb_size;
+    desc.log2_min_cb_size                  = (uint32_t)sps->log2_min_cb_size;
+    desc.log2_min_pu_size                  = (uint32_t)sps->log2_min_pu_size;
+    desc.min_cb_width                      = (uint32_t)sps->min_cb_width;
+    desc.min_pu_width                      = (uint32_t)sps->min_pu_width;
+    desc.min_pu_height                     = (uint32_t)sps->min_pu_height;
+    desc.log2_min_tb_size                  = (uint32_t)sps->log2_min_tb_size;
+    desc.min_tb_width                      = (uint32_t)sps->min_tb_width;
+    desc.bs_width                          = (uint32_t)l->bs_width;
+    desc.bit_depth                         = (uint32_t)sps->bit_depth;
+    desc.pixel_shift                       = (uint32_t)sps->pixel_shift;
+    desc.chroma_format_idc                 = (uint32_t)sps->chroma_format_idc;
+    desc.qp_bd_offset                      = (uint32_t)sps->qp_bd_offset;
+    desc.max_tr_depth_intra                = (uint32_t)sps->max_transform_hierarchy_depth_intra;
+    desc.max_tr_depth_inter                = (uint32_t)sps->max_transform_hierarchy_depth_inter;
+    desc.log2_max_trafo_size               = (uint32_t)sps->log2_max_trafo_size;
+    desc.log2_max_transform_skip_block_size = (uint32_t)pps->log2_max_transform_skip_block_size;
+
+    desc.pcm_enabled                        = sps->pcm_enabled;
+    desc.log2_min_pcm_cb_size               = (uint8_t)sps->pcm.log2_min_pcm_cb_size;
+    desc.log2_max_pcm_cb_size               = (uint8_t)sps->pcm.log2_max_pcm_cb_size;
+    desc.pcm_bit_depth                      = sps->pcm.bit_depth;
+    desc.pcm_bit_depth_chroma               = sps->pcm.bit_depth_chroma;
+    desc.pcm_loop_filter_disabled           = sps->pcm_loop_filter_disabled;
+    desc.amp_enabled                        = sps->amp_enabled;
+    desc.sao_enabled                        = sps->sao_enabled;
+    desc.scaling_list_enabled               = sps->scaling_list_enabled;
+    desc.sign_data_hiding_flag              = pps->sign_data_hiding_flag;
+    desc.transform_skip_enabled_flag        = pps->transform_skip_enabled_flag;
+    desc.transform_skip_rotation_enabled    = sps->transform_skip_rotation_enabled;
+    desc.transform_skip_context_enabled     = sps->transform_skip_context_enabled;
+    desc.implicit_rdpcm_enabled             = sps->implicit_rdpcm_enabled;
+    desc.explicit_rdpcm_enabled             = sps->explicit_rdpcm_enabled;
+    desc.persistent_rice_adaptation_enabled = sps->persistent_rice_adaptation_enabled;
+    desc.transquant_bypass_enable_flag      = pps->transquant_bypass_enable_flag;
+    desc.cu_qp_delta_enabled_flag           = pps->cu_qp_delta_enabled_flag;
+    desc.diff_cu_qp_delta_depth             = (uint8_t)pps->diff_cu_qp_delta_depth;
+    desc.entropy_coding_sync_enabled_flag   = pps->entropy_coding_sync_enabled_flag;
+    desc.weighted_pred_flag                 = pps->weighted_pred_flag;
+    desc.weighted_bipred_flag               = pps->weighted_bipred_flag;
+    desc.log2_parallel_merge_level          = (uint8_t)pps->log2_parallel_merge_level;
+    desc.cabac_bypass_alignment_enabled_flag = sps->cabac_bypass_alignment_enabled;
+
+    desc.pps_cb_qp_offset                  = (int8_t)pps->cb_qp_offset;
+    desc.pps_cr_qp_offset                  = (int8_t)pps->cr_qp_offset;
+    desc.log2_sao_offset_scale_luma        = (int8_t)pps->log2_sao_offset_scale_luma;
+    desc.log2_sao_offset_scale_chroma      = (int8_t)pps->log2_sao_offset_scale_chroma;
+    desc.chroma_qp_offset_list_len_minus1  = (int8_t)pps->chroma_qp_offset_list_len_minus1;
+    memcpy(desc.cb_qp_offset_list, pps->cb_qp_offset_list, sizeof(desc.cb_qp_offset_list));
+    memcpy(desc.cr_qp_offset_list, pps->cr_qp_offset_list, sizeof(desc.cr_qp_offset_list));
+
+    desc.slice_type                         = (uint8_t)s->sh.slice_type;
+    desc.cabac_init_flag                    = s->sh.cabac_init_flag;
+    desc.mvd_l1_zero_flag                   = s->sh.mvd_l1_zero_flag;
+    desc.slice_temporal_mvp_enabled_flag    = s->sh.slice_temporal_mvp_enabled_flag;
+    desc.collocated_list                    = s->sh.collocated_list;
+    desc.collocated_ref_idx                 = (uint8_t)s->sh.collocated_ref_idx;
+    desc.max_num_merge_cand                 = s->sh.max_num_merge_cand;
+    for (int c = 0; c < 3; c++)
+        desc.slice_sao_flag[c] = s->sh.slice_sample_adaptive_offset_flag[c];
+    desc.disable_deblocking_filter_flag             = s->sh.disable_deblocking_filter_flag;
+    desc.slice_loop_filter_across_slices_enabled_flag = s->sh.slice_loop_filter_across_slices_enabled_flag;
+    desc.cu_chroma_qp_offset_enabled_flag           = s->sh.cu_chroma_qp_offset_enabled_flag;
+    desc.is_ref_frame                               = (uint8_t)is_ref;
+    desc.slice_qp                                   = s->sh.slice_qp;
+    desc.slice_cb_qp_offset                         = (int8_t)s->sh.slice_cb_qp_offset;
+    desc.slice_cr_qp_offset                         = (int8_t)s->sh.slice_cr_qp_offset;
+    desc.beta_offset                                = (int8_t)s->sh.beta_offset;
+    desc.tc_offset                                  = (int8_t)s->sh.tc_offset;
+    desc.diff_cu_chroma_qp_offset_depth             = pps->diff_cu_chroma_qp_offset_depth;
+    desc.poc                                        = s->poc;
+
+    desc.nal_data         = nal_ptr;
+    desc.nal_size         = nal_bytes;
+    desc.entries          = is_wpp ? entries : NULL;
+    desc.num_entry_points = is_wpp ? (uint32_t)s->sh.num_entry_point_offsets : 0u;
+
+    desc.rec_buf        = s->ps3_rec_buf;
+    desc.rec_row_stride = rec_row_stride;
+    desc.ctu_tab        = (PS3HevcCtuEntry *)s->ps3_ctu_tab;
+    desc.vertical_bs    = l->vertical_bs;
+    desc.horizontal_bs  = l->horizontal_bs;
+    desc.qp_y_tab       = l->qp_y_tab;
+    desc.is_pcm         = l->is_pcm;
+    desc.sao_ctbs       = (PS3HevcSaoCtb *)s->ps3_sao_ctbs;
+    desc.deblock_ctbs   = (PS3HevcDeblockCtb *)s->ps3_db_ctbs;
+    desc.mv_col16_out   = is_ref ? l->cur_frame->ps3_mv_col16 : NULL;
+
+    memset(s->ps3_ctu_tab, 0, ctb_total * sizeof(PS3HevcCtuEntry));
+    s->ps3_rec_pos = 0;
+
+    int ent_ret = s->ps3_ent_cb(s->ps3_ent_opaque, &desc);
+    if (ent_ret != 0) {
+        if (is_ref) {
+            av_freep(&l->cur_frame->ps3_mv_col16);
+            l->cur_frame->ps3_mv_col16_cap = 0;
+        }
+        hdr->num_refs = saved_num_refs;
+        memcpy(s->ps3_ref_frames, saved_refs, sizeof(saved_refs));
+        s->ps3_rec_pos = saved_rec_pos;
+        return ent_ret;
+    }
+
+    s->ps3_rec_pos = (unsigned int)(sps->ctb_height * rec_row_stride);
+    return 0;
+}
+
+static void ps3_run_spu_recon(HEVCContext *s, HEVCLayerContext *l,
+                              const HEVCPPS *pps, const HEVCSPS *sps, AVFrame *f)
+{
+    if (!s->ps3_rec_active || !s->ps3_recon_cb)
+        return;
+    int do_verify = s->ps3_dbg_verify_run;
+    int vidx = s->ps3_dbg_verify;
+    s->ps3_dbg_verify_run = 0;
+    if (do_verify)
+        s->ps3_dbg_verify++;
+
+    const int ctb_w = sps->ctb_width, ctb_h = sps->ctb_height, ctb_sz = 1 << sps->log2_ctb_size;
+    const int nctu = ctb_w * ctb_h;
+    const int bpp = sps->pixel_shift ? 2 : 1;
+    const int w0 = sps->width, h0 = sps->height;
+    const int wc = (w0 + 1) >> 1, hc = (h0 + 1) >> 1;
+    PS3VerifyChk *ppu_chk = NULL, *spu_chk = NULL;
+    uint8_t *ppu_px[3] = { NULL, NULL, NULL };
+
+    if (do_verify) {
+        ppu_chk = av_malloc_array((size_t)nctu * 3u, sizeof(PS3VerifyChk));
+        spu_chk = av_malloc_array((size_t)nctu * 3u, sizeof(PS3VerifyChk));
+        if (ppu_chk && spu_chk) {
+            ps3_verify_plane_ctus(f, 0, w0, h0, ctb_w, ctb_h, ctb_sz, bpp, ppu_chk);
+            if (sps->chroma_format_idc) {
+                ps3_verify_plane_ctus(f, 1, wc, hc, ctb_w, ctb_h, ctb_sz >> 1, bpp, ppu_chk + nctu);
+                ps3_verify_plane_ctus(f, 2, wc, hc, ctb_w, ctb_h, ctb_sz >> 1, bpp, ppu_chk + 2 * nctu);
+            }
+            if ((uint64_t)w0 * (uint64_t)h0 <= 1280ULL * 720ULL) {
+                int pw[3] = { w0, wc, wc }, ph[3] = { h0, hc, hc };
+                int np = sps->chroma_format_idc ? 3 : 1;
+                for (int p = 0; p < np; p++) {
+                    ppu_px[p] = av_malloc((size_t)pw[p] * (size_t)ph[p] * (size_t)bpp);
+                    if (ppu_px[p]) {
+                        for (int y = 0; y < ph[p]; y++)
+                            memcpy(ppu_px[p] + (ptrdiff_t)y * pw[p] * bpp,
+                                   f->data[p] + (ptrdiff_t)y * f->linesize[p],
+                                   (size_t)pw[p] * (size_t)bpp);
+                    }
+                }
+            }
+            for (int y = 0; y < h0; y++)
+                memset(f->data[0] + (ptrdiff_t)y * f->linesize[0], 0, (size_t)w0 * (size_t)bpp);
+            if (sps->chroma_format_idc) {
+                for (int p = 1; p <= 2; p++)
+                    for (int y = 0; y < hc; y++)
+                        memset(f->data[p] + (ptrdiff_t)y * f->linesize[p], 0, (size_t)wc * (size_t)bpp);
+            }
+            if (!s->ps3_ent_ran) {
+                const H2645NAL *vn = NULL;
+                int ent_r = -1;
+                if (vidx == 0)
+                    ps3_vprintf(s->avctx, "[DBG_F0] enter spu_ent rec=%p", (void *)s->ps3_rec_buf);
+                if (ps3_is_single_vcl_au(s, &vn)) {
+                    ent_r = ps3_dispatch_spu_ent(s, l, pps, sps, vn);
+                    if (ent_r == 0)
+                        s->ps3_ent_ran = 1;
+                }
+                if (vidx == 0)
+                    ps3_vprintf(s->avctx, "[DBG_F0] exit spu_ent ran=%d ret=%d rec=%p", s->ps3_ent_ran, ent_r, (void *)s->ps3_rec_buf);
+            }
+        }
+    }
+
+    PS3HevcReconDesc desc = {
+        .width             = (uint32_t)sps->width,
+        .height            = (uint32_t)sps->height,
+        .ctb_width         = (uint32_t)sps->ctb_width,
+        .ctb_height        = (uint32_t)sps->ctb_height,
+        .log2_ctb_size     = (uint32_t)sps->log2_ctb_size,
+        .bit_depth         = (uint32_t)sps->bit_depth,
+        .pixel_shift       = (uint32_t)sps->pixel_shift,
+        .chroma_format_idc = (uint32_t)sps->chroma_format_idc,
+        .data              = { f->data[0], f->data[1], f->data[2] },
+        .linesize          = { f->linesize[0], f->linesize[1], f->linesize[2] },
+        .hdr               = (const PS3HevcReconHdr *)s->ps3_recon_hdr,
+        .rec_buf           = s->ps3_rec_buf,
+        .rec_bytes         = s->ps3_rec_pos,
+        .ctu_tab           = (const PS3HevcCtuEntry *)s->ps3_ctu_tab,
+    };
+    if (do_verify && vidx == 0)
+        ps3_vprintf(s->avctx, "[DBG_F0] enter spu_recon");
+    s->ps3_recon_cb(s->ps3_recon_opaque, &desc);
+    if (do_verify && vidx == 0)
+        ps3_vprintf(s->avctx, "[DBG_F0] exit spu_recon");
+
+    if (do_verify && ppu_chk && spu_chk) {
+        int bad[3] = { 0, 0, 0 }, dumped = 0;
+        const PS3HevcCtuEntry *tab = (const PS3HevcCtuEntry *)s->ps3_ctu_tab;
+        ps3_verify_plane_ctus(f, 0, w0, h0, ctb_w, ctb_h, ctb_sz, bpp, spu_chk);
+        if (sps->chroma_format_idc) {
+            ps3_verify_plane_ctus(f, 1, wc, hc, ctb_w, ctb_h, ctb_sz >> 1, bpp, spu_chk + nctu);
+            ps3_verify_plane_ctus(f, 2, wc, hc, ctb_w, ctb_h, ctb_sz >> 1, bpp, spu_chk + 2 * nctu);
+        }
+        int np = sps->chroma_format_idc ? 3 : 1;
+        for (int idx = 0; idx < nctu; idx++) {
+            int cy = idx / ctb_w, cx = idx % ctb_w;
+            for (int p = 0; p < np; p++) {
+                PS3VerifyChk a = ppu_chk[p * nctu + idx];
+                PS3VerifyChk b = spu_chk[p * nctu + idx];
+                if (a.sum != b.sum || a.x != b.x) {
+                    bad[p]++;
+                    if (dumped < 4) {
+                        ps3_vprintf(s->avctx,
+                               "[VERIFY] DIFF f=%d slice=%d ctu=(%d,%d) p=%d ppu=(%llu,%08llx) spu=(%llu,%08llx) tab=(%u,%u)",
+                               vidx, s->sh.slice_type, cx, cy, p,
+                               (unsigned long long)a.sum, (unsigned long long)a.x,
+                               (unsigned long long)b.sum, (unsigned long long)b.x,
+                               tab[idx].off, tab[idx].bytes);
+                        if (ppu_px[p]) {
+                            int pw = p ? wc : w0, ph = p ? hc : h0, cs = p ? (ctb_sz >> 1) : ctb_sz;
+                            int px0 = cx * cs, py0 = cy * cs;
+                            int px1 = FFMIN(px0 + cs, pw), py1 = FFMIN(py0 + cs, ph);
+                            int shown = 0;
+                            for (int yy = py0; yy < py1 && shown < 4; yy++) {
+                                for (int xx = px0; xx < px1 && shown < 4; xx++) {
+                                    uint32_t pv = (bpp == 1) ? ppu_px[p][yy * pw + xx] : ((const uint16_t *)(const void *)ppu_px[p])[yy * pw + xx];
+                                    uint32_t sv = (bpp == 1) ? f->data[p][yy * f->linesize[p] + xx] : ((const uint16_t *)(const void *)(f->data[p] + yy * f->linesize[p]))[xx];
+                                    if (pv != sv) {
+                                        ps3_vprintf(s->avctx,
+                                               "[VERIFY]   px(%d,%d) ppu=%u spu=%u", xx, yy, pv, sv);
+                                        shown++;
+                                    }
+                                }
+                            }
+                        }
+                        if (tab[idx].bytes > 0)
+                            ps3_dump_ctu_ops(s->avctx, s->ps3_rec_buf + tab[idx].off, tab[idx].bytes, (uint32_t)cx, (uint32_t)cy);
+                        dumped++;
+                    }
+                }
+            }
+        }
+        ps3_vprintf(s->avctx,
+               "[VERIFY] f=%d %dx%d bd=%d slice=%d bad_ctus=(%d,%d,%d)/%d data0=%p ls=(%d,%d,%d)",
+               vidx, w0, h0, sps->bit_depth, s->sh.slice_type, bad[0], bad[1], bad[2], nctu,
+               (void *)f->data[0], f->linesize[0], f->linesize[1], f->linesize[2]);
+    }
+    av_freep(&ppu_chk);
+    av_freep(&spu_chk);
+    for (int p = 0; p < 3; p++)
+        av_freep(&ppu_px[p]);
+
+    s->ps3_rec_active  = 0;
+    s->ps3_rec_started = 0;
+    (void)pps;
+}
+
 static int hls_transform_unit(HEVCLocalContext *lc,
                               const HEVCLayerContext *l,
                               const HEVCPPS *pps, const HEVCSPS *sps,
@@ -1300,7 +2118,7 @@ static int hls_transform_unit(HEVCLocalContext *lc,
         int trafo_size = 1 << log2_trafo_size;
         ff_hevc_set_neighbour_available(lc, x0, y0, trafo_size, trafo_size, sps->log2_ctb_size);
 
-        s->hpc.intra_pred[log2_trafo_size - 2](lc, pps, x0, y0, 0);
+        ps3_do_intra_pred(lc, pps, x0, y0, log2_trafo_size, 0);
     }
 
     if (cbf_luma || cbf_cb[0] || cbf_cr[0] ||
@@ -1387,7 +2205,7 @@ static int hls_transform_unit(HEVCLocalContext *lc,
                 if (lc->cu.pred_mode == MODE_INTRA) {
                     ff_hevc_set_neighbour_available(lc, x0, y0 + (i << log2_trafo_size_c),
                                                     trafo_size_h, trafo_size_v, sps->log2_ctb_size);
-                    s->hpc.intra_pred[log2_trafo_size_c - 2](lc, pps, x0, y0 + (i << log2_trafo_size_c), 1);
+                    ps3_do_intra_pred(lc, pps, x0, y0 + (i << log2_trafo_size_c), log2_trafo_size_c, 1);
                 }
                 if (cbf_cb[i])
                     ff_hevc_hls_residual_coding(lc, pps, x0, y0 + (i << log2_trafo_size_c),
@@ -1417,7 +2235,7 @@ static int hls_transform_unit(HEVCLocalContext *lc,
                 if (lc->cu.pred_mode == MODE_INTRA) {
                     ff_hevc_set_neighbour_available(lc, x0, y0 + (i << log2_trafo_size_c),
                                                     trafo_size_h, trafo_size_v, sps->log2_ctb_size);
-                    s->hpc.intra_pred[log2_trafo_size_c - 2](lc, pps, x0, y0 + (i << log2_trafo_size_c), 2);
+                    ps3_do_intra_pred(lc, pps, x0, y0 + (i << log2_trafo_size_c), log2_trafo_size_c, 2);
                 }
                 if (cbf_cr[i])
                     ff_hevc_hls_residual_coding(lc, pps, x0, y0 + (i << log2_trafo_size_c),
@@ -1446,7 +2264,7 @@ static int hls_transform_unit(HEVCLocalContext *lc,
                 if (lc->cu.pred_mode == MODE_INTRA) {
                     ff_hevc_set_neighbour_available(lc, xBase, yBase + (i << log2_trafo_size),
                                                     trafo_size_h, trafo_size_v, sps->log2_ctb_size);
-                    s->hpc.intra_pred[log2_trafo_size - 2](lc, pps, xBase, yBase + (i << log2_trafo_size), 1);
+                    ps3_do_intra_pred(lc, pps, xBase, yBase + (i << log2_trafo_size), log2_trafo_size, 1);
                 }
                 if (cbf_cb[i])
                     ff_hevc_hls_residual_coding(lc, pps, xBase, yBase + (i << log2_trafo_size),
@@ -1456,7 +2274,7 @@ static int hls_transform_unit(HEVCLocalContext *lc,
                 if (lc->cu.pred_mode == MODE_INTRA) {
                     ff_hevc_set_neighbour_available(lc, xBase, yBase + (i << log2_trafo_size),
                                                 trafo_size_h, trafo_size_v, sps->log2_ctb_size);
-                    s->hpc.intra_pred[log2_trafo_size - 2](lc, pps, xBase, yBase + (i << log2_trafo_size), 2);
+                    ps3_do_intra_pred(lc, pps, xBase, yBase + (i << log2_trafo_size), log2_trafo_size, 2);
                 }
                 if (cbf_cr[i])
                     ff_hevc_hls_residual_coding(lc, pps, xBase, yBase + (i << log2_trafo_size),
@@ -1469,26 +2287,26 @@ static int hls_transform_unit(HEVCLocalContext *lc,
             int trafo_size_v = 1 << (log2_trafo_size_c + sps->vshift[1]);
             ff_hevc_set_neighbour_available(lc, x0, y0, trafo_size_h, trafo_size_v,
                                             sps->log2_ctb_size);
-            s->hpc.intra_pred[log2_trafo_size_c - 2](lc, pps, x0, y0, 1);
-            s->hpc.intra_pred[log2_trafo_size_c - 2](lc, pps, x0, y0, 2);
+            ps3_do_intra_pred(lc, pps, x0, y0, log2_trafo_size_c, 1);
+            ps3_do_intra_pred(lc, pps, x0, y0, log2_trafo_size_c, 2);
             if (sps->chroma_format_idc == 2) {
                 ff_hevc_set_neighbour_available(lc, x0, y0 + (1 << log2_trafo_size_c),
                                                 trafo_size_h, trafo_size_v, sps->log2_ctb_size);
-                s->hpc.intra_pred[log2_trafo_size_c - 2](lc, pps, x0, y0 + (1 << log2_trafo_size_c), 1);
-                s->hpc.intra_pred[log2_trafo_size_c - 2](lc, pps, x0, y0 + (1 << log2_trafo_size_c), 2);
+                ps3_do_intra_pred(lc, pps, x0, y0 + (1 << log2_trafo_size_c), log2_trafo_size_c, 1);
+                ps3_do_intra_pred(lc, pps, x0, y0 + (1 << log2_trafo_size_c), log2_trafo_size_c, 2);
             }
         } else if (blk_idx == 3) {
             int trafo_size_h = 1 << (log2_trafo_size + 1);
             int trafo_size_v = 1 << (log2_trafo_size + sps->vshift[1]);
             ff_hevc_set_neighbour_available(lc, xBase, yBase,
                                             trafo_size_h, trafo_size_v, sps->log2_ctb_size);
-            s->hpc.intra_pred[log2_trafo_size - 2](lc, pps, xBase, yBase, 1);
-            s->hpc.intra_pred[log2_trafo_size - 2](lc, pps, xBase, yBase, 2);
+            ps3_do_intra_pred(lc, pps, xBase, yBase, log2_trafo_size, 1);
+            ps3_do_intra_pred(lc, pps, xBase, yBase, log2_trafo_size, 2);
             if (sps->chroma_format_idc == 2) {
                 ff_hevc_set_neighbour_available(lc, xBase, yBase + (1 << log2_trafo_size),
                                                 trafo_size_h, trafo_size_v, sps->log2_ctb_size);
-                s->hpc.intra_pred[log2_trafo_size - 2](lc, pps, xBase, yBase + (1 << log2_trafo_size), 1);
-                s->hpc.intra_pred[log2_trafo_size - 2](lc, pps, xBase, yBase + (1 << log2_trafo_size), 2);
+                ps3_do_intra_pred(lc, pps, xBase, yBase + (1 << log2_trafo_size), log2_trafo_size, 1);
+                ps3_do_intra_pred(lc, pps, xBase, yBase + (1 << log2_trafo_size), log2_trafo_size, 2);
             }
         }
     }
@@ -1664,6 +2482,47 @@ static int hls_pcm_sample(HEVCLocalContext *lc, const HEVCLayerContext *l,
     if (ret < 0)
         return ret;
 
+    if (s->ps3_rec_active) {
+        uint8_t ybuf[32 * 32 * 2];
+        uint8_t ubuf[16 * 16 * 2];
+        uint8_t vbuf[16 * 16 * 2];
+        ptrdiff_t ys = (ptrdiff_t)cb_size << sps->pixel_shift;
+        int cw = cb_size >> sps->hshift[1], ch = cb_size >> sps->vshift[1];
+        ptrdiff_t cs = (ptrdiff_t)cw << sps->pixel_shift;
+        s->hevcdsp.put_pcm(ybuf, ys, cb_size, cb_size, &gb, sps->pcm.bit_depth);
+        if (sps->chroma_format_idc) {
+            s->hevcdsp.put_pcm(ubuf, cs, cw, ch, &gb, sps->pcm.bit_depth_chroma);
+            s->hevcdsp.put_pcm(vbuf, cs, cw, ch, &gb, sps->pcm.bit_depth_chroma);
+        }
+        PS3HevcRecPcm pcm_op = {
+            .op      = PS3_REC_OP_PCM,
+            .x0      = (uint8_t)(x0 - s->ps3_cur_x_ctb),
+            .y0      = (uint8_t)(y0 - s->ps3_cur_y_ctb),
+            .log2_cb = (uint8_t)log2_cb_size,
+        };
+        ff_ps3_rec_append((HEVCContext *)s, &pcm_op, sizeof(pcm_op));
+        ff_ps3_rec_append((HEVCContext *)s, ybuf, (unsigned int)(ys * cb_size));
+        if (sps->chroma_format_idc) {
+            ff_ps3_rec_append((HEVCContext *)s, ubuf, (unsigned int)(cs * ch));
+            ff_ps3_rec_append((HEVCContext *)s, vbuf, (unsigned int)(cs * ch));
+        }
+        if (s->ps3_dbg_verify_run) {
+            for (int r = 0; r < cb_size; r++)
+                memcpy(dst0 + r * stride0, ybuf + r * ys, (size_t)ys);
+            if (sps->chroma_format_idc) {
+                ptrdiff_t stride1 = s->cur_frame->f->linesize[1];
+                ptrdiff_t stride2 = s->cur_frame->f->linesize[2];
+                uint8_t *dst1 = &s->cur_frame->f->data[1][(y0 >> sps->vshift[1]) * stride1 + ((x0 >> sps->hshift[1]) << sps->pixel_shift)];
+                uint8_t *dst2 = &s->cur_frame->f->data[2][(y0 >> sps->vshift[2]) * stride2 + ((x0 >> sps->hshift[2]) << sps->pixel_shift)];
+                for (int r = 0; r < ch; r++) {
+                    memcpy(dst1 + r * stride1, ubuf + r * cs, (size_t)cs);
+                    memcpy(dst2 + r * stride2, vbuf + r * cs, (size_t)cs);
+                }
+            }
+        }
+        return 0;
+    }
+
     s->hevcdsp.put_pcm(dst0, stride0, cb_size, cb_size, &gb, sps->pcm.bit_depth);
     if (sps->chroma_format_idc) {
         ptrdiff_t stride1 = s->cur_frame->f->linesize[1];
@@ -1742,10 +2601,12 @@ static void luma_mc_uni(HEVCLocalContext *lc,
     if (!weight_flag)
         s->hevcdsp.put_hevc_qpel_uni[idx][!!my][!!mx](dst, dststride, src, srcstride,
                                                       block_h, mx, my, block_w);
-    else
+    else {
+        ff_hevc_ppc_prof.mc_w_cnt++;
         s->hevcdsp.put_hevc_qpel_uni_w[idx][!!my][!!mx](dst, dststride, src, srcstride,
                                                         block_h, s->sh.luma_log2_weight_denom,
                                                         luma_weight, luma_offset, mx, my, block_w);
+    }
 }
 
 /**
@@ -1830,7 +2691,8 @@ static void luma_mc_bi(HEVCLocalContext *lc,
     if (!weight_flag)
         s->hevcdsp.put_hevc_qpel_bi[idx][!!my1][!!mx1](dst, dststride, src1, src1stride, lc->tmp,
                                                        block_h, mx1, my1, block_w);
-    else
+    else {
+        ff_hevc_ppc_prof.mc_w_cnt++;
         s->hevcdsp.put_hevc_qpel_bi_w[idx][!!my1][!!mx1](dst, dststride, src1, src1stride, lc->tmp,
                                                          block_h, s->sh.luma_log2_weight_denom,
                                                          s->sh.luma_weight_l0[current_mv->ref_idx[0]],
@@ -1838,6 +2700,7 @@ static void luma_mc_bi(HEVCLocalContext *lc,
                                                          s->sh.luma_offset_l0[current_mv->ref_idx[0]],
                                                          s->sh.luma_offset_l1[current_mv->ref_idx[1]],
                                                          mx1, my1, block_w);
+    }
 
 }
 
@@ -2146,6 +3009,35 @@ static void hls_prediction_unit(HEVCLocalContext *lc,
         hevc_await_progress(s, ref1, &current_mv.mv[1], y0, nPbH);
     }
 
+    if (s->ps3_rec_active) {
+        HEVCContext *s_mut = (HEVCContext *)s;
+        int weight_flag = (s->sh.slice_type == HEVC_SLICE_P && pps->weighted_pred_flag) ||
+                          (s->sh.slice_type == HEVC_SLICE_B && pps->weighted_bipred_flag);
+        PS3HevcRecInter ri = {
+            .op        = PS3_REC_OP_INTER,
+            .flags     = (uint8_t)((current_mv.pred_flag & 3) | (weight_flag ? 4 : 0)),
+            .ref0      = (current_mv.pred_flag & PF_L0) ? ps3_reg_ref(s_mut, ref0->f) : 0,
+            .ref1      = (current_mv.pred_flag & PF_L1) ? ps3_reg_ref(s_mut, ref1->f) : 0,
+            .x0        = (uint8_t)(x0 - s->ps3_cur_x_ctb),
+            .y0        = (uint8_t)(y0 - s->ps3_cur_y_ctb),
+            .w         = (uint8_t)nPbW,
+            .h         = (uint8_t)nPbH,
+            .mv0x      = current_mv.mv[0].x,
+            .mv0y      = current_mv.mv[0].y,
+            .mv1x      = current_mv.mv[1].x,
+            .mv1y      = current_mv.mv[1].y,
+            .slice_idx = (uint16_t)s->ps3_cur_slice_idx,
+            .ref_idx0  = (uint8_t)current_mv.ref_idx[0],
+            .ref_idx1  = (uint8_t)current_mv.ref_idx[1],
+        };
+        if (s->ps3_rec_active) {
+            if (weight_flag)
+                ff_hevc_ppc_prof.mc_w_cnt++;
+            ff_ps3_rec_append(s_mut, &ri, sizeof(ri));
+            if (!s_mut->ps3_dbg_verify_run)
+                return;
+        }
+    }
     if (current_mv.pred_flag == PF_L0) {
         int x0_c = x0 >> sps->hshift[1];
         int y0_c = y0 >> sps->vshift[1];
@@ -2456,8 +3348,10 @@ static int hls_coding_unit(HEVCLocalContext *lc, const HEVCContext *s,
     }
 
     if (SAMPLE_CTB(l->skip_flag, x_cb, y_cb)) {
+        uint64_t pt0 = hevc_read_tb();
         hls_prediction_unit(lc, l, pps, sps,
                             x0, y0, cb_size, cb_size, log2_cb_size, 0, idx);
+        ff_hevc_ppc_prof.mc_tb += hevc_read_tb() - pt0;
         intra_prediction_unit_default_value(lc, l, sps, x0, y0, log2_cb_size);
 
         if (!s->sh.disable_deblocking_filter_flag)
@@ -2489,9 +3383,12 @@ static int hls_coding_unit(HEVCLocalContext *lc, const HEVCContext *s,
                 if (ret < 0)
                     return ret;
             } else {
+                uint64_t pt0 = hevc_read_tb();
                 intra_prediction_unit(lc, l, sps, x0, y0, log2_cb_size);
+                ff_hevc_ppc_prof.intra_tb += hevc_read_tb() - pt0;
             }
         } else {
+            uint64_t pt0 = hevc_read_tb();
             intra_prediction_unit_default_value(lc, l, sps, x0, y0, log2_cb_size);
             switch (lc->cu.part_mode) {
             case PART_2Nx2N:
@@ -2545,6 +3442,7 @@ static int hls_coding_unit(HEVCLocalContext *lc, const HEVCContext *s,
                                     x0 + cb_size / 2, y0 + cb_size / 2, cb_size / 2, cb_size / 2, log2_cb_size, 3, idx - 1);
                 break;
             }
+            ff_hevc_ppc_prof.mc_tb += hevc_read_tb() - pt0;
         }
 
         if (!pcm_flag) {
@@ -2559,9 +3457,11 @@ static int hls_coding_unit(HEVCLocalContext *lc, const HEVCContext *s,
                 lc->cu.max_trafo_depth = lc->cu.pred_mode == MODE_INTRA ?
                                          sps->max_transform_hierarchy_depth_intra + lc->cu.intra_split_flag :
                                          sps->max_transform_hierarchy_depth_inter;
+                uint64_t tt0 = hevc_read_tb();
                 ret = hls_transform_tree(lc, l, pps, sps, x0, y0, x0, y0, x0, y0,
                                          log2_cb_size,
                                          log2_cb_size, 0, 0, cbf, cbf);
+                ff_hevc_ppc_prof.tu_tb += hevc_read_tb() - tt0;
                 if (ret < 0)
                     return ret;
             } else {
@@ -2769,7 +3669,19 @@ static int hls_decode_entry(HEVCContext *s, GetBitContext *gb)
         l->deblock[ctb_addr_rs].tc_offset   = s->sh.tc_offset;
         l->filter_slice_edges[ctb_addr_rs]  = s->sh.slice_loop_filter_across_slices_enabled_flag;
 
-        more_data = hls_coding_quadtree(lc, l, pps, sps, x_ctb, y_ctb, sps->log2_ctb_size, 0);
+        {
+            uint64_t ct0 = hevc_read_tb();
+            s->ps3_cur_x_ctb = x_ctb;
+            s->ps3_cur_y_ctb = y_ctb;
+            s->ps3_ctb_rec_start = s->ps3_rec_pos;
+            more_data = hls_coding_quadtree(lc, l, pps, sps, x_ctb, y_ctb, sps->log2_ctb_size, 0);
+            if (s->ps3_rec_active && more_data >= 0) {
+                PS3HevcCtuEntry *tab = (PS3HevcCtuEntry *)s->ps3_ctu_tab;
+                tab[ctb_addr_rs].off   = s->ps3_ctb_rec_start;
+                tab[ctb_addr_rs].bytes = s->ps3_rec_pos - s->ps3_ctb_rec_start;
+            }
+            ff_hevc_ppc_prof.ctu_tb += hevc_read_tb() - ct0;
+        }
         if (more_data < 0) {
             l->tab_slice_address[ctb_addr_rs] = -1;
             return more_data;
@@ -2778,12 +3690,15 @@ static int hls_decode_entry(HEVCContext *s, GetBitContext *gb)
 
         ctb_addr_ts++;
         ff_hevc_save_states(lc, pps, ctb_addr_ts);
-        ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
+        if (!s->ps3_filter_cb)
+            ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
     }
 
     if (x_ctb + ctb_size >= sps->width &&
-        y_ctb + ctb_size >= sps->height)
-        ff_hevc_hls_filter(lc, l, pps, x_ctb, y_ctb, ctb_size);
+        y_ctb + ctb_size >= sps->height) {
+        if (!s->ps3_filter_cb)
+            ff_hevc_hls_filter(lc, l, pps, x_ctb, y_ctb, ctb_size);
+    }
 
     return ctb_addr_ts;
 }
@@ -2840,7 +3755,11 @@ static int hls_decode_entry_wpp(AVCodecContext *avctx, void *hevc_lclist,
         l->deblock[ctb_addr_rs].tc_offset   = s->sh.tc_offset;
         l->filter_slice_edges[ctb_addr_rs]  = s->sh.slice_loop_filter_across_slices_enabled_flag;
 
-        more_data = hls_coding_quadtree(lc, l, pps, sps, x_ctb, y_ctb, sps->log2_ctb_size, 0);
+        {
+            uint64_t ct0 = hevc_read_tb();
+            more_data = hls_coding_quadtree(lc, l, pps, sps, x_ctb, y_ctb, sps->log2_ctb_size, 0);
+            ff_hevc_ppc_prof.ctu_tb += hevc_read_tb() - ct0;
+        }
 
         if (more_data < 0) {
             ret = more_data;
@@ -2851,7 +3770,8 @@ static int hls_decode_entry_wpp(AVCodecContext *avctx, void *hevc_lclist,
 
         ff_hevc_save_states(lc, pps, ctb_addr_ts);
         ff_thread_progress_report(&s->wpp_progress[ctb_row], ++progress);
-        ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
+        if (!s->ps3_filter_cb)
+            ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
 
         if (!more_data && (x_ctb+ctb_size) < sps->width && ctb_row != s->sh.num_entry_point_offsets) {
             /* Casting const away here is safe, because it is an atomic operation. */
@@ -2861,7 +3781,8 @@ static int hls_decode_entry_wpp(AVCodecContext *avctx, void *hevc_lclist,
         }
 
         if ((x_ctb+ctb_size) >= sps->width && (y_ctb+ctb_size) >= sps->height ) {
-            ff_hevc_hls_filter(lc, l, pps, x_ctb, y_ctb, ctb_size);
+            if (!s->ps3_filter_cb)
+                ff_hevc_hls_filter(lc, l, pps, x_ctb, y_ctb, ctb_size);
             ff_thread_progress_report(&s->wpp_progress[ctb_row], INT_MAX);
             return ctb_addr_ts;
         }
@@ -3030,6 +3951,15 @@ static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
     }
 
     s->slice_initialized = 1;
+    ps3_recon_slice_begin(s, l, pps, pps->sps);
+
+    if (s->ps3_rec_active && !s->ps3_dbg_verify_run && s->ps3_ent_cb &&
+        ps3_is_single_vcl_au(s, NULL)) {
+        if (ps3_dispatch_spu_ent(s, l, pps, pps->sps, nal) == 0) {
+            s->ps3_ent_ran = 1;
+            return 0;
+        }
+    }
 
     if (s->avctx->hwaccel)
         return FF_HW_CALL(s->avctx, decode_slice, nal->raw_data, nal->raw_size);
@@ -3471,11 +4401,156 @@ static int verify_md5(HEVCContext *s, AVFrame *frame)
     return err;
     }
 
+static int ps3_prep_spu_loop_filters(HEVCContext *s, const HEVCLayerContext *l,
+                                     const HEVCPPS *pps, const HEVCSPS *sps,
+                                     AVFrame *f, PS3HevcFrameDesc *out_desc)
+{
+    int skip = 0;
+    if (s->avctx->skip_loop_filter >= AVDISCARD_ALL ||
+        (s->avctx->skip_loop_filter >= AVDISCARD_NONKEY && !IS_IDR(s)) ||
+        (s->avctx->skip_loop_filter >= AVDISCARD_NONINTRA &&
+         s->sh.slice_type != HEVC_SLICE_I) ||
+        (s->avctx->skip_loop_filter >= AVDISCARD_BIDIR &&
+         s->sh.slice_type == HEVC_SLICE_B) ||
+        (s->avctx->skip_loop_filter >= AVDISCARD_NONREF &&
+         ff_hevc_nal_is_nonref(s->nal_unit_type)))
+        skip = 1;
+
+    if (skip)
+        return 0;
+
+    const unsigned int ctb_total = (unsigned int)sps->ctb_width * (unsigned int)sps->ctb_height;
+    if (ctb_total == 0)
+        return 0;
+
+    if (s->ps3_ctb_cap < ctb_total) {
+        av_freep(&s->ps3_db_ctbs);
+        av_freep(&s->ps3_sao_ctbs);
+        s->ps3_db_ctbs  = av_calloc(ctb_total, sizeof(PS3HevcDeblockCtb));
+        s->ps3_sao_ctbs = av_calloc(ctb_total, sizeof(PS3HevcSaoCtb));
+        if (!s->ps3_db_ctbs || !s->ps3_sao_ctbs) {
+            av_freep(&s->ps3_db_ctbs);
+            av_freep(&s->ps3_sao_ctbs);
+            s->ps3_ctb_cap = 0;
+            return 0;
+        }
+        s->ps3_ctb_cap = ctb_total;
+    }
+
+    PS3HevcDeblockCtb *db_out  = (PS3HevcDeblockCtb *)s->ps3_db_ctbs;
+    PS3HevcSaoCtb     *sao_out = (PS3HevcSaoCtb *)s->ps3_sao_ctbs;
+    if (!s->ps3_ent_ran) {
+        for (unsigned int idx = 0; idx < ctb_total; idx++) {
+            db_out[idx].beta_offset = (int16_t)l->deblock[idx].beta_offset;
+            db_out[idx].tc_offset   = (int16_t)l->deblock[idx].tc_offset;
+
+            const SAOParams *src_sao = &l->sao[idx];
+            PS3HevcSaoCtb   *dst_sao = &sao_out[idx];
+            for (int c = 0; c < 3; c++) {
+                dst_sao->type_idx[c]      = src_sao->type_idx[c];
+                dst_sao->band_position[c] = src_sao->band_position[c];
+                dst_sao->eo_class[c]      = (uint8_t)src_sao->eo_class[c];
+                for (int k = 0; k < 5; k++)
+                    dst_sao->offset_val[c][k] = src_sao->offset_val[c][k];
+            }
+            dst_sao->filter_slice_edges = l->filter_slice_edges[idx];
+            dst_sao->slice_addr         = l->tab_slice_address[idx];
+            dst_sao->tile_id            = (pps->tiles_enabled_flag && pps->ctb_addr_rs_to_ts && pps->tile_id)
+                                          ? pps->tile_id[pps->ctb_addr_rs_to_ts[idx]] : 0;
+        }
+    }
+
+    PS3HevcFrameDesc desc = {
+        .width                    = (uint32_t)sps->width,
+        .height                   = (uint32_t)sps->height,
+        .ctb_width                = (uint32_t)sps->ctb_width,
+        .ctb_height               = (uint32_t)sps->ctb_height,
+        .log2_ctb_size            = (uint32_t)sps->log2_ctb_size,
+        .log2_min_cb_size         = (uint32_t)sps->log2_min_cb_size,
+        .log2_min_pu_size         = (uint32_t)sps->log2_min_pu_size,
+        .min_cb_width             = (uint32_t)sps->min_cb_width,
+        .min_pu_width             = (uint32_t)sps->min_pu_width,
+        .min_pu_height            = (uint32_t)sps->min_pu_height,
+        .bs_width                 = (uint32_t)l->bs_width,
+        .bit_depth                = (uint32_t)sps->bit_depth,
+        .pixel_shift              = (uint32_t)sps->pixel_shift,
+        .chroma_format_idc        = (uint32_t)sps->chroma_format_idc,
+        .pcmf                     = (uint32_t)((sps->pcm_enabled && sps->pcm_loop_filter_disabled) ||
+                                               pps->transquant_bypass_enable_flag),
+        .tiles_enabled            = (uint32_t)pps->tiles_enabled_flag,
+        .loop_filter_across_tiles = (uint32_t)pps->loop_filter_across_tiles_enabled_flag,
+        .cb_qp_offset             = pps->cb_qp_offset,
+        .cr_qp_offset             = pps->cr_qp_offset,
+        .do_deblock               = 1,
+        .do_sao                   = (uint32_t)sps->sao_enabled,
+        .data                     = { f->data[0], f->data[1], f->data[2] },
+        .linesize                 = { f->linesize[0], f->linesize[1], f->linesize[2] },
+        .vertical_bs              = l->vertical_bs,
+        .horizontal_bs            = l->horizontal_bs,
+        .qp_y_tab                 = l->qp_y_tab,
+        .is_pcm                   = l->is_pcm,
+        .deblock_ctbs             = db_out,
+        .sao_ctbs                 = sao_out,
+    };
+    *out_desc = desc;
+    return 1;
+}
+
+static void ps3_run_spu_loop_filters(HEVCContext *s, const HEVCLayerContext *l,
+                                     const HEVCPPS *pps, const HEVCSPS *sps,
+                                     AVFrame *f)
+{
+    PS3HevcFrameDesc desc;
+    if (ps3_prep_spu_loop_filters(s, l, pps, sps, f, &desc))
+        s->ps3_filter_cb(s->ps3_filter_opaque, &desc);
+}
+
 static int hevc_frame_end(HEVCContext *s, HEVCLayerContext *l)
 {
     HEVCFrame *out = l->cur_frame;
     const AVFilmGrainParams *fgp;
     av_unused int ret;
+
+    if (s->ps3_rec_active && s->ps3_recon_cb && !s->avctx->hwaccel && s->pps && s->pps->sps && out->f) {
+        if (!s->ps3_dbg_verify_run) {
+            PS3HevcFrameDesc flt_desc;
+            int has_flt = 0;
+            if (s->ps3_filter_cb)
+                has_flt = ps3_prep_spu_loop_filters(s, l, s->pps, s->pps->sps, out->f, &flt_desc);
+            PS3HevcReconDesc desc = {
+                .width             = (uint32_t)s->pps->sps->width,
+                .height            = (uint32_t)s->pps->sps->height,
+                .ctb_width         = (uint32_t)s->pps->sps->ctb_width,
+                .ctb_height        = (uint32_t)s->pps->sps->ctb_height,
+                .log2_ctb_size     = (uint32_t)s->pps->sps->log2_ctb_size,
+                .bit_depth         = (uint32_t)s->pps->sps->bit_depth,
+                .pixel_shift       = (uint32_t)s->pps->sps->pixel_shift,
+                .chroma_format_idc = (uint32_t)s->pps->sps->chroma_format_idc,
+                .data              = { out->f->data[0], out->f->data[1], out->f->data[2] },
+                .linesize          = { out->f->linesize[0], out->f->linesize[1], out->f->linesize[2] },
+                .hdr               = (const PS3HevcReconHdr *)s->ps3_recon_hdr,
+                .rec_buf           = s->ps3_rec_buf,
+                .rec_bytes         = s->ps3_rec_pos,
+                .ctu_tab           = (const PS3HevcCtuEntry *)s->ps3_ctu_tab,
+                .async_mode        = 1u,
+                .has_filter        = (uint32_t)has_flt,
+                .cur_avframe       = out->f,
+                .ref_avframes      = (const void *const *)s->ps3_ref_frames,
+            };
+            if (has_flt)
+                desc.filter_desc = flt_desc;
+            s->ps3_recon_cb(s->ps3_recon_opaque, &desc);
+        } else {
+            ps3_run_spu_recon(s, l, s->pps, s->pps->sps, out->f);
+            if (s->ps3_filter_cb)
+                ps3_run_spu_loop_filters(s, l, s->pps, s->pps->sps, out->f);
+        }
+    } else {
+        if (s->ps3_recon_cb)
+            s->ps3_recon_cb(s->ps3_recon_opaque, NULL);
+        if (s->ps3_filter_cb && !s->avctx->hwaccel && s->pps && s->pps->sps && out->f)
+            ps3_run_spu_loop_filters(s, l, s->pps, s->pps->sps, out->f);
+    }
 
     if (out->needs_fg) {
         av_assert0(out->frame_grain->buf[0]);
@@ -3688,6 +4763,10 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
     s->last_eos = s->eos;
     s->eos = 0;
     s->slice_initialized = 0;
+    s->ps3_rec_active = 0;
+    s->ps3_rec_started = 0;
+    s->ps3_ent_ran = 0;
+    s->ps3_dbg_verify_run = 0;
     if (s->last_eos)
         decode_reset_recovery_point(s);
 
@@ -3784,6 +4863,11 @@ fail:
 
         if (ret >= 0)
             ret = hevc_frame_end(s, l);
+        else {
+            s->ps3_rec_active = 0;
+            s->ps3_rec_started = 0;
+            s->ps3_ent_ran = 0;
+        }
 
         if (s->avctx->active_thread_type == FF_THREAD_FRAME)
             ff_progress_frame_report(&l->cur_frame->tf, INT_MAX);
@@ -3927,6 +5011,29 @@ static av_cold int hevc_decode_free(AVCodecContext *avctx)
     }
 
     av_refstruct_unref(&s->vps);
+    if (s->ps3_recon_cb)
+        s->ps3_recon_cb(s->ps3_recon_opaque, NULL);
+    av_freep(&s->ps3_db_ctbs);
+    av_freep(&s->ps3_sao_ctbs);
+    s->ps3_ctb_cap = 0;
+    for (int b = 0; b < 2; b++) {
+        av_freep(&s->ps3_rec_buf_bank[b]);
+        av_freep(&s->ps3_ctu_tab_bank[b]);
+        av_freep(&s->ps3_recon_hdr_bank[b]);
+        s->ps3_rec_cap_bank[b] = 0;
+        s->ps3_ctu_tab_cap_bank[b] = 0;
+    }
+    s->ps3_rec_buf = NULL;
+    s->ps3_ctu_tab = NULL;
+    s->ps3_recon_hdr = NULL;
+    s->ps3_rec_cap = 0;
+    s->ps3_rec_pos = 0;
+    s->ps3_ctu_tab_cap = 0;
+    s->ps3_rec_active = 0;
+    s->ps3_rec_started = 0;
+    s->ps3_ent_ran = 0;
+    s->ps3_dbg_verify_run = 0;
+
     av_refstruct_unref(&s->pps);
 
     ff_dovi_ctx_unref(&s->dovi_ctx);
@@ -4042,6 +5149,20 @@ static int hevc_update_thread_context(AVCodecContext *dst,
         av_refstruct_replace(&s->ps.pps_list[i], s0->ps.pps_list[i]);
 
     // PPS do not persist between frames
+    av_freep(&s->ps3_db_ctbs);
+    av_freep(&s->ps3_sao_ctbs);
+    s->ps3_ctb_cap = 0;
+    av_freep(&s->ps3_rec_buf);
+    av_freep(&s->ps3_ctu_tab);
+    av_freep(&s->ps3_recon_hdr);
+    s->ps3_rec_cap = 0;
+    s->ps3_rec_pos = 0;
+    s->ps3_ctu_tab_cap = 0;
+    s->ps3_rec_active = 0;
+    s->ps3_rec_started = 0;
+    s->ps3_ent_ran = 0;
+    s->ps3_dbg_verify_run = 0;
+
     av_refstruct_unref(&s->pps);
 
     s->poc_tid0   = s0->poc_tid0;
@@ -4187,11 +5308,17 @@ static av_cold int hevc_decode_init(AVCodecContext *avctx)
 static av_cold void hevc_decode_flush(AVCodecContext *avctx)
 {
     HEVCContext *s = avctx->priv_data;
+    if (s->ps3_recon_cb)
+        s->ps3_recon_cb(s->ps3_recon_opaque, NULL);
     ff_hevc_flush_dpb(s);
     ff_hevc_reset_sei(&s->sei);
     ff_dovi_ctx_flush(&s->dovi_ctx);
     av_buffer_unref(&s->rpu_buf);
     s->eos = 1;
+    s->ps3_rec_active = 0;
+    s->ps3_rec_started = 0;
+    s->ps3_ent_ran = 0;
+    s->ps3_dbg_verify_run = 0;
 
     if (FF_HW_HAS_CB(avctx, flush))
         FF_HW_SIMPLE_CALL(avctx, flush);
@@ -4227,6 +5354,58 @@ static const AVClass hevc_decoder_class = {
     .option     = options,
     .version    = LIBAVUTIL_VERSION_INT,
 };
+
+void ff_ps3_hevc_attach(AVCodecContext *avctx,
+                        void (*cb)(void *opaque, const void *frame_desc),
+                        void *opaque);
+
+void ff_ps3_hevc_attach(AVCodecContext *avctx,
+                        void (*cb)(void *opaque, const void *frame_desc),
+                        void *opaque)
+{
+    if (!avctx || !avctx->priv_data)
+        return;
+    HEVCContext *s = avctx->priv_data;
+    s->ps3_filter_cb     = cb;
+    s->ps3_filter_opaque = opaque;
+}
+
+void ff_ps3_hevc_set_verify_log(void (*cb)(const char *msg));
+
+void ff_ps3_hevc_set_verify_log(void (*cb)(const char *msg))
+{
+    ps3_verify_log_cb = cb;
+}
+
+void ff_ps3_hevc_attach_recon(AVCodecContext *avctx,
+                              int (*cb)(void *opaque, const void *recon_desc),
+                              void *opaque);
+
+void ff_ps3_hevc_attach_recon(AVCodecContext *avctx,
+                              int (*cb)(void *opaque, const void *recon_desc),
+                              void *opaque)
+{
+    if (!avctx || !avctx->priv_data)
+        return;
+    HEVCContext *s = avctx->priv_data;
+    s->ps3_recon_cb     = cb;
+    s->ps3_recon_opaque = opaque;
+}
+
+void ff_ps3_hevc_attach_ent(AVCodecContext *avctx,
+                            int (*cb)(void *opaque, const void *ent_desc),
+                            void *opaque);
+
+void ff_ps3_hevc_attach_ent(AVCodecContext *avctx,
+                            int (*cb)(void *opaque, const void *ent_desc),
+                            void *opaque)
+{
+    if (!avctx || !avctx->priv_data)
+        return;
+    HEVCContext *s = avctx->priv_data;
+    s->ps3_ent_cb     = cb;
+    s->ps3_ent_opaque = opaque;
+}
 
 const FFCodec ff_hevc_decoder = {
     .p.name                = "hevc",

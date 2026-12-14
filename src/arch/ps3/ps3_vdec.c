@@ -1156,12 +1156,14 @@ decoder_decode(struct media_codec *mc, struct video_decoder *vd,
     int64_t aclock_avtime = mp->mp_audio_clock_avtime;
     int epoch = mp->mp_audio_clock_epoch;
     int avdelta = mp->mp_avdelta;
+    int64_t hold_start = mp->mp_hold_start_avtime;
+    int hold_gate = mp->mp_hold_gate;
     hts_mutex_unlock(&mp->mp_clock_mutex);
 
     int64_t vpts = mb->mb_pts;
 
     if(aclock != PTS_UNSET && aclock_avtime > 0 && epoch == mb->mb_epoch && vpts != AV_NOPTS_VALUE) {
-      int64_t cur_avtime = arch_get_ts();
+      int64_t cur_avtime = (hold_gate && hold_start > 0) ? hold_start : arch_get_ts();
       int64_t est_aclock = aclock + (cur_avtime - aclock_avtime) + avdelta;
       int64_t drift = est_aclock - vpts;
 

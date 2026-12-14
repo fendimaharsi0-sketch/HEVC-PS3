@@ -51,6 +51,8 @@ void ff_hevc_unref_frame(HEVCFrame *frame, int flags)
         frame->refPicList = NULL;
 
         av_refstruct_unref(&frame->hwaccel_picture_private);
+        av_freep(&frame->ps3_mv_col16);
+        frame->ps3_mv_col16_cap = 0;
     }
 }
 

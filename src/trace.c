@@ -199,6 +199,8 @@ tracev(int flags, int level, const char *subsys, const char *fmt, va_list ap)
 	 write(log_fd, "\n", 1) != 1) {
 	close(log_fd);
 	log_fd = -1;
+      } else if(level <= TRACE_INFO) {
+	fsync(log_fd);
       }
     }
     memset(buf2, ' ', l);

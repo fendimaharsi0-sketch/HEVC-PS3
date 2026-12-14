@@ -378,6 +378,9 @@ typedef struct HEVCFrame {
 
     void *hwaccel_picture_private; ///< RefStruct reference
 
+    void *ps3_mv_col16;
+    unsigned int ps3_mv_col16_cap;
+
     // for secondary-layer frames, this is the DPB index of the base-layer frame
     // from the same AU, if it exists, otherwise -1
     int base_layer_frame;
@@ -581,7 +584,55 @@ typedef struct HEVCContext {
 
     AVBufferRef *rpu_buf;       ///< 0 or 1 Dolby Vision RPUs.
     DOVIContext dovi_ctx;       ///< Dolby Vision decoding context
+
+    /* PlayStation 3 Cell SPU loop-filter & CTU recon offload hooks */
+    void (*ps3_filter_cb)(void *opaque, const void *frame_desc);
+    void *ps3_filter_opaque;
+    void *ps3_db_ctbs;
+    void *ps3_sao_ctbs;
+    unsigned int ps3_ctb_cap;
+
+    int  (*ps3_recon_cb)(void *opaque, const void *recon_desc);
+    void *ps3_recon_opaque;
+    int  (*ps3_ent_cb)(void *opaque, const void *ent_desc);
+    void *ps3_ent_opaque;
+    int  ps3_ent_ran;
+    uint8_t *ps3_rec_buf;
+    unsigned int ps3_rec_cap;
+    unsigned int ps3_rec_pos;
+    void *ps3_ctu_tab;
+    unsigned int ps3_ctu_tab_cap;
+    unsigned int ps3_ctb_rec_start;
+    void *ps3_recon_hdr;
+    uint8_t *ps3_rec_buf_bank[2];
+    unsigned int ps3_rec_cap_bank[2];
+    void *ps3_ctu_tab_bank[2];
+    unsigned int ps3_ctu_tab_cap_bank[2];
+    void *ps3_recon_hdr_bank[2];
+    int ps3_async_bank;
+    const AVFrame *ps3_ref_frames[16];
+    int ps3_rec_active;
+    int ps3_rec_started;
+    int ps3_dbg_verify;
+    int ps3_dbg_verify_run;
+    int ps3_cur_x_ctb;
+    int ps3_cur_y_ctb;
+    int ps3_cur_slice_idx;
+    int ps3_stream_logged;
 } HEVCContext;
+
+int ff_ps3_rec_append_grow(HEVCContext *s, const void *data, unsigned int bytes);
+
+static av_always_inline int ff_ps3_rec_append(HEVCContext *s, const void *data, unsigned int bytes)
+{
+    unsigned int pos  = s->ps3_rec_pos;
+    unsigned int need = pos + bytes;
+    if (__builtin_expect(need > s->ps3_rec_cap, 0))
+        return ff_ps3_rec_append_grow(s, data, bytes);
+    memcpy(s->ps3_rec_buf + pos, data, bytes);
+    s->ps3_rec_pos = need;
+    return 0;
+}
 
 /**
  * Mark all frames in DPB as unused for reference.

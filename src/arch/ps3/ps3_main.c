@@ -138,7 +138,7 @@ memlogger_fn(callout_t *co, void *aux)
   int pagein;
   int pageout;
 
-  callout_arm(&memlogger, memlogger_fn, NULL, 1);
+  callout_arm(&memlogger, memlogger_fn, NULL, 5);
 
   struct {
     uint32_t total;
@@ -432,7 +432,7 @@ ps3_early_init(int argc, char **argv)
     return;
   }
   my_trace(APPNAMEUSER" starting from %s\n", argv[0]);
-  gconf.max_video_buffer_size = 64;
+  gconf.max_video_buffer_size = 24;
   gconf.binary = strdup(argv[0]);
 
   snprintf(buf, sizeof(buf), "%s", argv[0]);
@@ -681,7 +681,7 @@ main(int argc, char **argv)
   prop_set(memprop, "vmstat", PROP_SET_INT, 1);
   tempprop = prop_create(sysprop, "temp");
   hddprop = prop_create(sysprop, "hdd");
-  callout_arm(&memlogger, memlogger_fn, NULL, 1);
+  callout_arm(&memlogger, memlogger_fn, NULL, 5);
 
 #if ENABLE_PS3_VDEC
   TRACE(TRACE_DEBUG, "SPU", "Initializing SPUs");
@@ -689,6 +689,7 @@ main(int argc, char **argv)
 #endif
 
   TRACE(TRACE_DEBUG, "SYSTEM", "System version %s", gconf.os_info);
+  TRACE(TRACE_INFO, "BUILD", "Movian-HEVC PS3 build [" __DATE__ " " __TIME__ "] HEVC-SPU-AltiVec-CELL-r24");
 
   sys_event_queue_attribute_t attr = {
     .attr_protocol = 2,

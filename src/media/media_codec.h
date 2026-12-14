@@ -55,6 +55,8 @@ typedef struct media_codec {
 
   int (*get_buffer2)(struct AVCodecContext *s, AVFrame *frame, int flags);
 
+  int mc_accelerated;
+
 } media_codec_t;
 
 struct AVFormatContext;

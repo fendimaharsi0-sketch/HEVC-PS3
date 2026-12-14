@@ -66,8 +66,18 @@ widget(container_y, {
     align: center;
   });
 
+  widget(dummy, {
+    height: 1.2em;
+  });
+
   widget(label, {
-    caption: "Hardware SPU Cell VDEC Acceleration & RSX 60 FPS Engine";
+    caption: "HEVC HW acceleration:";
+    alpha: 0.8;
+    align: center;
+  });
+
+  widget(label, {
+    caption: "SPU&RSX H265 Decoder by fendimaharsi0-sketch";
     alpha: 0.6;
     align: center;
   });
