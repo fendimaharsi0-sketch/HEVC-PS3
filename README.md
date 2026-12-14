@@ -80,19 +80,16 @@ make -j$(nproc) pkg
 
 ---
 
-## Credits & Attribution
+## Credits & Acknowledgements
 
-If you port, fork, or reuse the HEVC SPU/RSX decoder from this repository in another video player or project, please give clear credit to its origin:
-
-- **HEVC SPU & RSX Hardware Decoder:** `fendimaharsi0-sketch` (`HEVC-PS3` / `Movian HEVC`)
+- **Original Creator & Architect:** [Andreas Öman](https://github.com/andoma) ([Lonelycoder AB](https://movian.tv/)) — Creator of Showtime / Movian and primary architect of the media player, GLW GUI engine, and core playback pipeline.
+- **PlayStation 3 Modernization & PSL1GHT v2 Port:** [Cruslan](https://github.com/Cruslan) — Port to modern PSL1GHT v2, monolithic single-stage build system, FFmpeg 9.0 migration, RSX command buffer stabilization, multi-format media engine expansion, memory safety hardening, and Cell PPE/SPE pipeline tuning.
+- **PSL1GHT & PS3 Toolchain Community:** The developers and contributors of the open-source [PSL1GHT SDK](https://github.com/ps3dev/ps3dev) and [ps3toolchain](https://github.com/ps3dev/ps3toolchain) projects.
+- **FFmpeg Contributors:** For the industry-standard multimedia demuxing, decoding, and filtering libraries.
+- **Experimental HEVC SPU & RSX Decoder:** [fendimaharsi0-sketch](https://github.com/fendimaharsi0-sketch) ([HEVC-PS3](https://github.com/fendimaharsi0-sketch/HEVC-PS3)) — Please include clear attribution if you port or modify the SPU/RSX HEVC decoder for another player or project.
 
 > [!NOTE]
 > This project was developed with the assistance of an AI coding assistant.
-
-This experimental build is hosted on top of the Movian media player codebase:
-
-- **Original Movian / Showtime Architecture:** `Andreas Öman` (`Lonelycoder AB` — [movian.tv](https://movian.tv))
-- **PlayStation 3 Modernization & PSL1GHT v2 Port:** `Cruslan` ([PS3-Movian-Next](https://github.com/Cruslan/PS3-Movian-Next) & [Cruslan/ps3dev](https://github.com/Cruslan/ps3dev))
 
 ---
 
