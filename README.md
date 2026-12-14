@@ -84,7 +84,10 @@ make -j$(nproc) pkg
 
 If you port, fork, or reuse the HEVC SPU/RSX decoder from this repository in another video player or project, please give clear credit to its origin:
 
-- **HEVC SPU & RSX Hardware Decoder:** `fendimaharsi0-sketch` (`HEVC-PS3` / `Movian HEVC`), developed with the assistance of an AI coding assistant.
+- **HEVC SPU & RSX Hardware Decoder:** `fendimaharsi0-sketch` (`HEVC-PS3` / `Movian HEVC`)
+
+> [!NOTE]
+> This project was developed with the assistance of an AI coding assistant.
 
 This experimental build is hosted on top of the Movian media player codebase:
 
