@@ -502,6 +502,11 @@ fa_image_from_video(const char *url0, const image_meta_t *im,
   *tim++ = 0;
   int secs;
 
+  if(cancellable_is_cancelled(c)) {
+    snprintf(errbuf, errlen, "Cancelled");
+    return NULL;
+  }
+
   if(!strcmp(tim, "cover"))
     secs = -1;
   else {
@@ -551,6 +556,11 @@ fa_image_from_video(const char *url0, const image_meta_t *im,
   }
 
   hts_mutex_lock(&image_from_video_mutex[1]);
+  if(cancellable_is_cancelled(c)) {
+    hts_mutex_unlock(&image_from_video_mutex[1]);
+    snprintf(errbuf, errlen, "Cancelled");
+    return NULL;
+  }
   img = fa_image_from_video2(url, im, cacheid, errbuf, errlen,
                              secs, stattime, c);
   if(img == NULL && !cancellable_is_cancelled(c)) {
