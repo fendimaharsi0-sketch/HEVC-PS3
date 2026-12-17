@@ -168,9 +168,10 @@ sysfb_free(void *ptr)
  * of physical memory, causing sys_memory_allocate to inevitably fail with CELL_ENOMEM (0x80010004)
  * when opening AVC or MPEG-2 videos.
  *
- * By sizing the primary TLSF heap pool to 96MB:
- *   96MB (TLSF Heap) + 8MB (RSX Host I/O) + 58MB (cellVdec AVC L4.2) + ~8MB (PPU Thread Stacks) = 170MB,
- * which comfortably resides well within the ~210MB ceiling, leaving ~40MB of uncommitted safety headroom.
+ * By sizing the primary TLSF heap pool to 80MB:
+ *   80MB (TLSF Heap) + 8MB (RSX Host I/O) + 58MB (cellVdec AVC L4.2) + ~8MB (PPU Thread Stacks) = 154MB,
+ * which comfortably resides well within the ~210MB ceiling and leaves extra physical RAM headroom
+ * for HEVC zero-copy RSX pools (`CELL_POOL`) and `halloc()` buffers without triggering low-mem warnings.
  *
  * @complexity Time: O(1) page allocation and pool initialization. Space: O(size) physical RAM mapped.
  */
@@ -182,14 +183,10 @@ static void mallocsetup(void)
   hts_lwmutex_init(&mutex);
 
   sys_mem_addr_t addr = 0;
-  int size = MB(96);
+  int size = MB(80);
 
-  /* Attempt primary 96MB allocation, leaving 100MB+ for hardware video decoding */
+  /* Attempt primary 80MB allocation, leaving 120MB+ for hardware video decoding & zero-copy pools */
   s32 r = sysMemoryAllocate(size, SYS_MEMORY_PAGE_SIZE_1M, &addr);
-  if(r != 0) {
-    size = MB(80);
-    r = sysMemoryAllocate(size, SYS_MEMORY_PAGE_SIZE_1M, &addr);
-  }
   if(r != 0) {
     size = MB(64);
     r = sysMemoryAllocate(size, SYS_MEMORY_PAGE_SIZE_1M, &addr);

@@ -1593,9 +1593,10 @@ static void ps3_dump_ctu_ops(AVCodecContext *avctx, const uint8_t *buf, uint32_t
         } else if (op == PS3_REC_OP_TU && pos + sizeof(PS3HevcRecTu) <= bytes) {
             const PS3HevcRecTu *tu = (const PS3HevcRecTu *)(buf + pos);
             ps3_vprintf(avctx,
-                   "[VERIFY]   ctu(%u,%u) op[%d]=TU c=%u xy=(%u,%u) l2=%u kind=%u clim=%u nz=%u rdpcm=%u",
-                   cx, cy, n, tu->c_idx, tu->x0, tu->y0, tu->log2_sz, tu->kind, tu->col_limit, tu->nz_rows, tu->rdpcm_mode);
-            pos += (uint32_t)sizeof(*tu) + (uint32_t)tu->nz_rows * (1u << tu->log2_sz) * 2u;
+                   "[VERIFY]   ctu(%u,%u) op[%d]=TU c=%u xy=(%u,%u) l2=%u kind=%u clim=%u nz=%u dc=%d rdpcm=%u",
+                   cx, cy, n, tu->c_idx, tu->x0, tu->y0, tu->log2_sz, tu->kind, tu->col_limit, tu->nz_rows, tu->dc_val, tu->rdpcm_mode);
+            pos += (uint32_t)sizeof(*tu) + ((tu->kind == 6u) ? ((uint32_t)(uint16_t)tu->dc_val * 4u)
+                                                             : ((uint32_t)tu->nz_rows * (1u << tu->log2_sz) * 2u));
         } else if (op == PS3_REC_OP_PCM && pos + sizeof(PS3HevcRecPcm) <= bytes) {
             const PS3HevcRecPcm *pcm = (const PS3HevcRecPcm *)(buf + pos);
             ps3_vprintf(avctx,

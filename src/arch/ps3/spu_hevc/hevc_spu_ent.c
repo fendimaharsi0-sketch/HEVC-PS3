@@ -398,6 +398,17 @@ ENT_PRIV int16_t  ls_coeffs[1024]  __attribute__((aligned(16)));
 ENT_PRIV uint32_t ls_sp_buf[1024]  __attribute__((aligned(16)));
 ENT_PRIV int16_t  ls_zscan_tab[18 * 18];
 
+static inline uint32_t ent_prof_ticks(void)
+{
+#ifdef __SPU__
+  return (uint32_t)spu_readch(SPU_RdDec);
+#else
+  return 0u;
+#endif
+}
+
+static uint32_t ent_tk_resid, ent_tk_bs, ent_tk_dma;
+
 typedef struct ent_cabac {
   int32_t range;
   int32_t low;
@@ -531,6 +542,8 @@ static inline void bs_maybe_slide(ent_cabac_t *c)
   }
 }
 
+static int32_t ent_low, ent_range;
+
 static int ent_init_cabac_decoder(ent_cabac_t *c, uint64_t ea, uint32_t size)
 {
   c->stream_ea   = ea;
@@ -545,122 +558,178 @@ static int ent_init_cabac_decoder(ent_cabac_t *c, uint64_t ea, uint32_t size)
   else
     c->low += ((*c->bytestream++) << 2) + 2;
   c->range = 0x1FE;
+  ent_low   = c->low;
+  ent_range = c->range;
   if ((c->range << (CABAC_BITS + 1)) < c->low)
     return -1;
   return 0;
 }
 
-static void ent_cabac_refill(ent_cabac_t *c)
+static int32_t __attribute__((noinline)) ent_cabac_refill_low(ent_cabac_t *c, int32_t low)
 {
   bs_maybe_slide(c);
-  c->low += (c->bytestream[0] << 9) + (c->bytestream[1] << 1);
-  c->low -= CABAC_MASK;
+  low += (c->bytestream[0] << 9) + (c->bytestream[1] << 1);
+  low -= CABAC_MASK;
   if (c->bytestream < c->bytestream_end)
     c->bytestream += 2;
+  return low;
 }
 
-static void ent_cabac_refill2(ent_cabac_t *c)
+static int32_t __attribute__((noinline)) ent_cabac_refill2_low(ent_cabac_t *c, int32_t low)
 {
   bs_maybe_slide(c);
-  unsigned x = (unsigned)(c->low ^ (c->low - 1));
+  unsigned x = (unsigned)(low ^ (low - 1));
   int i = 7 - ent_cabac_tables[H264_NORM_SHIFT_OFFSET + (x >> (CABAC_BITS - 1))];
   int add = -CABAC_MASK + (c->bytestream[0] << 9) + (c->bytestream[1] << 1);
-  c->low += add << i;
+  low += add << i;
   if (c->bytestream < c->bytestream_end)
     c->bytestream += 2;
+  return low;
 }
 
-static inline int get_cabac(ent_cabac_t *c, uint8_t *state)
+static inline __attribute__((always_inline)) int
+get_cabac_reg(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
+              uint8_t * __restrict__ state)
 {
   int s = *state;
+  int32_t range = *p_range;
+  int32_t low   = *p_low;
   const uint8_t *const tbl = ent_cabac_tables;
-  int RangeLPS = tbl[H264_LPS_RANGE_OFFSET + 2 * (c->range & 0xC0) + s];
+  int RangeLPS = tbl[H264_LPS_RANGE_OFFSET + 2 * (range & 0xC0) + s];
   int bit, lps_mask, shift;
 
-  c->range -= RangeLPS;
-  int r_sh = c->range << (CABAC_BITS + 1);
-  lps_mask  = (r_sh - c->low) >> 31;
-  c->low   -= r_sh & lps_mask;
-  c->range += (RangeLPS - c->range) & lps_mask;
-  s        ^= lps_mask;
-  *state    = tbl[H264_MLPS_STATE_OFFSET + 128 + s];
-  bit       = s & 1;
+  range -= RangeLPS;
+  int r_sh = range << (CABAC_BITS + 1);
+  lps_mask = (r_sh - low) >> 31;
+  low     -= r_sh & lps_mask;
+  range   = lps_mask ? RangeLPS : range;
+  s       ^= lps_mask;
+  *state   = tbl[H264_MLPS_STATE_OFFSET + 128 + s];
+  bit      = s & 1;
 
-  shift     = tbl[H264_NORM_SHIFT_OFFSET + c->range];
-  c->range <<= shift;
-  c->low   <<= shift;
-  if (__builtin_expect(!(c->low & CABAC_MASK), 0))
-    ent_cabac_refill2(c);
+#if defined(__SPU__)
+  shift    = __builtin_clz((unsigned)range) - 23;
+#elif defined(__GNUC__)
+  shift    = (range > 0) ? (__builtin_clz((unsigned)range) - 23) : 9;
+#else
+  shift    = tbl[H264_NORM_SHIFT_OFFSET + range];
+#endif
+  range  <<= shift;
+  low    <<= shift;
+  if (__builtin_expect(!(low & CABAC_MASK), 0))
+    low = ent_cabac_refill2_low(&gs.cc, low);
+  *p_range = range;
+  *p_low   = low;
   return bit;
 }
 
-static inline int get_cabac_bypass(ent_cabac_t *c)
+static inline __attribute__((always_inline)) int
+get_cabac_bypass_reg(int32_t * __restrict__ p_low, int32_t rc_range)
 {
-  int range, mask;
-  c->low += c->low;
-  if (__builtin_expect(!(c->low & CABAC_MASK), 0))
-    ent_cabac_refill(c);
-  range  = c->range << (CABAC_BITS + 1);
-  c->low -= range;
-  mask   = c->low >> 31;
-  c->low += range & mask;
+  int32_t low = *p_low;
+  int32_t range, mask;
+  low += low;
+  if (__builtin_expect(!(low & CABAC_MASK), 0))
+    low = ent_cabac_refill_low(&gs.cc, low);
+  range  = rc_range << (CABAC_BITS + 1);
+  low   -= range;
+  mask   = low >> 31;
+  low   += range & mask;
+  *p_low = low;
   return mask + 1;
 }
 
-static inline uint32_t get_cabac_bypass_bits(ent_cabac_t *c, int n)
+static inline __attribute__((always_inline)) uint32_t
+get_cabac_bypass_bits_reg(int32_t * __restrict__ p_low, int32_t rc_range, int n)
 {
   uint32_t bits = 0;
-  int32_t low = c->low;
-  const int32_t range = c->range << (CABAC_BITS + 1);
+  int32_t low = *p_low;
+  const int32_t range = rc_range << (CABAC_BITS + 1);
+  if (__builtin_expect((uint32_t)n <= 8u && (n == 0 || (low & ((1 << (9 - n)) - 1)) != 0), 1)) {
+    for (int i = 0; i < n; i++) {
+      low += low;
+      low -= range;
+      int32_t mask = low >> 31;
+      low += range & mask;
+      bits = (bits << 1) | (uint32_t)(mask + 1);
+    }
+    *p_low = low;
+    return bits;
+  }
   for (int i = 0; i < n; i++) {
     low += low;
-    if (__builtin_expect(!(low & CABAC_MASK), 0)) {
-      c->low = low;
-      ent_cabac_refill(c);
-      low = c->low;
-    }
+    if (__builtin_expect(!(low & CABAC_MASK), 0))
+      low = ent_cabac_refill_low(&gs.cc, low);
     low -= range;
     int32_t mask = low >> 31;
     low += range & mask;
     bits = (bits << 1) | (uint32_t)(mask + 1);
   }
-  c->low = low;
+  *p_low = low;
   return bits;
 }
 
-static inline int get_cabac_bypass_sign(ent_cabac_t *c, int val)
+static inline __attribute__((always_inline)) int get_cabac(ent_cabac_t * __restrict__ c,
+                                                         uint8_t * __restrict__ state)
 {
-  int range, mask;
-  c->low += c->low;
-  if (__builtin_expect(!(c->low & CABAC_MASK), 0))
-    ent_cabac_refill(c);
-  range   = c->range << (CABAC_BITS + 1);
-  c->low -= range;
-  mask    = c->low >> 31;
-  range  &= mask;
-  c->low += range;
+  (void)c;
+  return get_cabac_reg(&ent_low, &ent_range, state);
+}
+
+static inline __attribute__((always_inline)) int get_cabac_bypass(ent_cabac_t * __restrict__ c)
+{
+  (void)c;
+  return get_cabac_bypass_reg(&ent_low, ent_range);
+}
+
+static inline __attribute__((always_inline)) uint32_t get_cabac_bypass_bits(ent_cabac_t * __restrict__ c, int n)
+{
+  (void)c;
+  return get_cabac_bypass_bits_reg(&ent_low, ent_range, n);
+}
+
+static inline __attribute__((always_inline)) int get_cabac_bypass_sign(ent_cabac_t * __restrict__ c, int val)
+{
+  (void)c;
+  int32_t low = ent_low;
+  int32_t range, mask;
+  low += low;
+  if (__builtin_expect(!(low & CABAC_MASK), 0))
+    low = ent_cabac_refill_low(&gs.cc, low);
+  range   = ent_range << (CABAC_BITS + 1);
+  low    -= range;
+  mask    = low >> 31;
+  low    += range & mask;
+  ent_low = low;
   return (val ^ mask) - mask;
 }
 
 static int get_cabac_terminate(ent_cabac_t *c)
 {
-  c->range -= 2;
-  if (c->low < (c->range << (CABAC_BITS + 1))) {
-    int shift = (uint32_t)(c->range - 0x100) >> 31;
-    c->range <<= shift;
-    c->low   <<= shift;
-    if (!(c->low & CABAC_MASK))
-      ent_cabac_refill(c);
+  int32_t range = ent_range - 2;
+  int32_t low   = ent_low;
+  if (low < (range << (CABAC_BITS + 1))) {
+    int shift = (uint32_t)(range - 0x100) >> 31;
+    range <<= shift;
+    low   <<= shift;
+    if (!(low & CABAC_MASK))
+      low = ent_cabac_refill_low(c, low);
+    ent_range = range;
+    ent_low   = low;
     return 0;
   }
+  ent_range = range;
+  c->low    = low;
+  c->range  = range;
   return (int)(c->win_off + (uint32_t)(c->bytestream - c->bytestream_start));
 }
 
 static const uint8_t *ent_skip_bytes(ent_cabac_t *c, int n)
 {
   const uint8_t *ptr = c->bytestream;
-  if (c->low & 0x1)   ptr--;
-  if (c->low & 0x1FF) ptr--;
+  int32_t low = ent_low;
+  if (low & 0x1)   ptr--;
+  if (low & 0x1FF) ptr--;
   uint32_t cur_off = c->win_off + (uint32_t)(ptr - c->bytestream_start);
   if (cur_off + (uint32_t)n > c->stream_size)
     return NULL;
@@ -678,6 +747,8 @@ static const uint8_t *ent_skip_bytes(ent_cabac_t *c, int n)
   else
     c->low += ((*c->bytestream++) << 2) + 2;
   c->range = 0x1FE;
+  ent_low   = c->low;
+  ent_range = c->range;
   if ((c->range << (CABAC_BITS + 1)) < c->low)
     return NULL;
   return ls_dma_scr;
@@ -1282,6 +1353,7 @@ static int boundary_strength(const hevc_ent_mvf_t *curr, const hevc_ent_mvf_t *n
 
 static void deblocking_boundary_strengths(int x0, int y0, int log2_tr_sz)
 {
+  const uint32_t tp0 = ent_prof_ticks();
   int tr_sz = 1 << log2_tr_sz;
   int l2pu = gs.log2_min_pu, l2tu = gs.log2_min_tb;
   int is_intra = mvf_at(x0 >> l2pu, y0 >> l2pu)->pred_flag == HEVC_ENT_PF_INTRA;
@@ -1317,7 +1389,7 @@ static void deblocking_boundary_strengths(int x0, int y0, int log2_tr_sz)
       ls_row_vbs[y_bs][x_bs] = (uint8_t)bs;
     }
   }
-  if (log2_tr_sz > l2pu && !is_intra) {
+  if (log2_tr_sz > l2pu && !is_intra && gs.cu_part_mode != PART_2Nx2N) {
     for (int j = 8; j < tr_sz; j += 8) {
       int yp_pu = (y0 + j - 1) >> l2pu, yq_pu = (y0 + j) >> l2pu;
       int y_bs  = ((y0 + j) - gs.y_ctb) >> 2;
@@ -1335,6 +1407,7 @@ static void deblocking_boundary_strengths(int x0, int y0, int log2_tr_sz)
       }
     }
   }
+  ent_tk_bs += tp0 - ent_prof_ticks();
 }
 
 /* ---------- HEVC CABAC Syntax Elements ---------- */
@@ -1532,9 +1605,40 @@ static void ent_emit_intra_pred(int x0, int y0, int log2_size, int c_idx)
   ent_rec_append(&in, sizeof(in));
 }
 
+static inline __attribute__((always_inline)) int32_t
+ent_read_coeff_rem_reg(int32_t * __restrict__ p_low, int32_t rc_range, int base_lvl,
+                       int *rice, int *rice_init, int sb_type, int persistent_rice)
+{
+  int pfx = 0, sfx = 0, rem = 0;
+  int r = *rice;
+  while (pfx < 31 && get_cabac_bypass_reg(p_low, rc_range)) pfx++;
+  if (pfx < 3) {
+    if (r > 0) sfx = (int)get_cabac_bypass_bits_reg(p_low, rc_range, r);
+    rem = (pfx << r) + sfx;
+  } else if (pfx < 31 && (pfx - 3 + r) <= 22) {
+    int bits = pfx - 3 + r;
+    if (bits > 0) sfx = (int)get_cabac_bypass_bits_reg(p_low, rc_range, bits);
+    rem = (((1 << (pfx - 3)) + 2) << r) + sfx;
+  }
+  int32_t lvl = base_lvl + rem;
+  if (lvl > (3 << r))
+    *rice = persistent_rice ? (r + 1) : ENT_MIN(r + 1, 4);
+  if (persistent_rice && !*rice_init) {
+    int rinit = gs.stat_coeff[sb_type] / 4;
+    if (rem >= (3 << rinit)) gs.stat_coeff[sb_type]++;
+    else if (2 * rem < (1 << rinit) && gs.stat_coeff[sb_type] > 0) gs.stat_coeff[sb_type]--;
+    *rice_init = 1;
+  }
+  return lvl;
+}
+
 static void __attribute__((optimize("O3")))
 ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int c_idx)
 {
+  const uint32_t tp0 = ent_prof_ticks();
+  int32_t rc_low   = ent_low;
+  int32_t rc_range = ent_range;
+#define RC_CABAC(ctx) get_cabac_reg(&rc_low, &rc_range, &gs.cabac_state[ctx])
   static const uint8_t level_scale[6] = { 40, 45, 51, 57, 64, 72 };
   static const int qp_c[14] = { 29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37 };
   static const uint8_t rem6[76] = {
@@ -1557,7 +1661,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
 
   if (!gs.cu_tq_bypass) {
     if (j->transform_skip_enabled_flag && log2_tr_sz <= (int)j->log2_max_transform_skip_block_size)
-      tskip = GET_CABAC(TRANSFORM_SKIP_FLAG_OFFSET + (c_idx ? 1 : 0));
+      tskip = RC_CABAC(TRANSFORM_SKIP_FLAG_OFFSET + (c_idx ? 1 : 0));
     if (c_idx == 0) {
       qp = gs.qp_y + gs.qp_bd_offset;
     } else {
@@ -1582,9 +1686,9 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
   }
 
   if (gs.cu_pred_mode == MODE_INTER && j->explicit_rdpcm_enabled && (tskip || gs.cu_tq_bypass)) {
-    erdpcm = GET_CABAC(EXPLICIT_RDPCM_FLAG_OFFSET + (c_idx ? 1 : 0));
+    erdpcm = RC_CABAC(EXPLICIT_RDPCM_FLAG_OFFSET + (c_idx ? 1 : 0));
     if (erdpcm)
-      erdpcm_dir = GET_CABAC(EXPLICIT_RDPCM_DIR_FLAG_OFFSET + (c_idx ? 1 : 0));
+      erdpcm_dir = RC_CABAC(EXPLICIT_RDPCM_DIR_FLAG_OFFSET + (c_idx ? 1 : 0));
   }
 
   int last_x = 0, last_y = 0;
@@ -1592,20 +1696,20 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
     int i = 0, max_p = (log2_tr_sz << 1) - 1;
     int coff = !c_idx ? (3 * (log2_tr_sz - 2) + ((log2_tr_sz - 1) >> 2)) : 15;
     int csh  = !c_idx ? ((log2_tr_sz + 1) >> 2) : (log2_tr_sz - 2);
-    while (i < max_p && GET_CABAC(LAST_SIGNIFICANT_COEFF_X_PREFIX_OFFSET + (i >> csh) + coff)) i++;
+    while (i < max_p && RC_CABAC(LAST_SIGNIFICANT_COEFF_X_PREFIX_OFFSET + (i >> csh) + coff)) i++;
     last_x = i;
     i = 0;
-    while (i < max_p && GET_CABAC(LAST_SIGNIFICANT_COEFF_Y_PREFIX_OFFSET + (i >> csh) + coff)) i++;
+    while (i < max_p && RC_CABAC(LAST_SIGNIFICANT_COEFF_Y_PREFIX_OFFSET + (i >> csh) + coff)) i++;
     last_y = i;
   }
   if (last_x > 3) {
-    int len = (last_x >> 1) - 1, sfx = 0;
-    for (int b = 0; b < len; b++) sfx = (sfx << 1) | get_cabac_bypass(&gs.cc);
+    int len = (last_x >> 1) - 1;
+    int sfx = (int)get_cabac_bypass_bits_reg(&rc_low, rc_range, len);
     last_x = (1 << len) * (2 + (last_x & 1)) + sfx;
   }
   if (last_y > 3) {
-    int len = (last_y >> 1) - 1, sfx = 0;
-    for (int b = 0; b < len; b++) sfx = (sfx << 1) | get_cabac_bypass(&gs.cc);
+    int len = (last_y >> 1) - 1;
+    int sfx = (int)get_cabac_bypass_bits_reg(&rc_low, rc_range, len);
     last_y = (1 << len) * (2 + (last_y & 1)) + sfx;
   }
   if (scan_idx == SCAN_VERT) ENT_SWAP(int, last_x, last_y);
@@ -1660,7 +1764,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       int ctx_cg = 0;
       if (x_cg < max_cg) ctx_cg += (int)((cg_mask >> (cg_bit + 8)) & 1ULL);
       if (y_cg < max_cg) ctx_cg += (int)((cg_mask >> (cg_bit + 1)) & 1ULL);
-      sig_cg = GET_CABAC(SIGNIFICANT_COEFF_GROUP_FLAG_OFFSET + (ctx_cg ? 1 : 0) + (c_idx ? 2 : 0));
+      sig_cg = RC_CABAC(SIGNIFICANT_COEFF_GROUP_FLAG_OFFSET + (ctx_cg ? 1 : 0) + (c_idx ? 2 : 0));
       implicit_nz = 1;
     } else {
       sig_cg = ((x_cg == x_cg_last && y_cg == y_cg_last) || (x_cg == 0 && y_cg == 0));
@@ -1680,22 +1784,41 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
     if (y_cg < max_cg) prev_sig += (int)(((cg_mask >> (cg_bit + 1)) & 1ULL) << 1);
 
     if (sig_cg && n_end >= 0) {
-      static const uint8_t ctx_map[] = {
-        0,1,4,5, 2,3,4,5, 6,6,8,8, 7,7,8,8,
-        1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0,
-        2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0,
-        2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0,
-        2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2
+      static const uint8_t sig_ctx_lut[3][6][16] = {
+        { /* SCAN_DIAG */
+          { 0,2,1,6, 3,4,7,6, 4,5,7,8, 5,8,8,8 },
+          { 1,1,1,1, 1,1,0,0, 0,0,0,0, 0,0,0,0 },
+          { 2,1,2,0, 1,2,0,0, 1,2,0,0, 1,0,0,0 },
+          { 2,2,1,2, 1,0,2,1, 0,0,1,0, 0,0,0,0 },
+          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
+          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
+        },
+        { /* SCAN_HORIZ */
+          { 0,1,4,5, 2,3,4,5, 6,6,8,8, 7,7,8,8 },
+          { 1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0 },
+          { 2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0 },
+          { 2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0 },
+          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
+          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
+        },
+        { /* SCAN_VERT */
+          { 0,2,6,7, 1,3,6,7, 4,4,8,8, 5,5,8,8 },
+          { 1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0 },
+          { 2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0 },
+          { 2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0 },
+          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
+          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
+        },
       };
-      const uint8_t *cmp;
+      int cmp_row;
       int scf = c_idx ? 27 : 0;
       if (j->transform_skip_context_enabled && (tskip || gs.cu_tq_bypass)) {
-        cmp = &ctx_map[64];
+        cmp_row = 5;
         scf = c_idx ? 41 : 40;
       } else if (log2_tr_sz == 2) {
-        cmp = &ctx_map[0];
+        cmp_row = 0;
       } else {
-        cmp = &ctx_map[(prev_sig + 1) << 4];
+        cmp_row = prev_sig + 1;
         if (c_idx == 0) {
           if (x_cg > 0 || y_cg > 0) scf += 3;
           scf += (log2_tr_sz == 3) ? ((scan_idx == SCAN_DIAG) ? 9 : 15) : 21;
@@ -1703,19 +1826,19 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
           scf += (log2_tr_sz == 3) ? 9 : 12;
         }
       }
+      const uint8_t *sig_ctx_n = sig_ctx_lut[scan_idx][cmp_row];
+      uint8_t *scf_state = &gs.cabac_state[SIGNIFICANT_COEFF_FLAG_OFFSET + scf];
       for (int n = n_end; n > 0; n--) {
-        int xc = sx_off[n], yc = sy_off[n];
-        if (GET_CABAC(SIGNIFICANT_COEFF_FLAG_OFFSET + scf + cmp[(yc << 2) + xc])) {
+        if (get_cabac_reg(&rc_low, &rc_range, &scf_state[sig_ctx_n[n]]))
           sig_idx[nb_sig++] = (uint8_t)n;
-          implicit_nz = 0;
-        }
       }
+      if (nb_sig > 0) implicit_nz = 0;
       if (implicit_nz == 0) {
         if (j->transform_skip_context_enabled && (tskip || gs.cu_tq_bypass))
           scf = c_idx ? 43 : 42;
         else
           scf = (i == 0) ? (c_idx ? 27 : 0) : (2 + scf);
-        if (GET_CABAC(SIGNIFICANT_COEFF_FLAG_OFFSET + scf))
+        if (RC_CABAC(SIGNIFICANT_COEFF_FLAG_OFFSET + scf))
           sig_idx[nb_sig++] = 0;
       } else {
         sig_idx[nb_sig++] = 0;
@@ -1736,7 +1859,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       int g1_lim = (nb_sig > 8) ? 8 : nb_sig;
       for (int m = 0; m < g1_lim; m++) {
         int inc = (ctx_set << 2) + greater1_ctx + (c_idx ? 16 : 0);
-        if (GET_CABAC(COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + inc)) {
+        if (RC_CABAC(COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + inc)) {
           gt1_mask |= (1u << m);
           greater1_ctx = 0;
           if (fg1_idx == -1) fg1_idx = m;
@@ -1750,11 +1873,11 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
                           (pred_intra == 10 || pred_intra == 26))) &&
                         (last_nz_cg - first_nz_cg >= 4);
       if (fg1_idx != -1)
-        gt2 = GET_CABAC(COEFF_ABS_LEVEL_GREATER2_FLAG_OFFSET + ctx_set + (c_idx ? 4 : 0));
+        gt2 = RC_CABAC(COEFF_ABS_LEVEL_GREATER2_FLAG_OFFSET + ctx_set + (c_idx ? 4 : 0));
 
       int nb_sign = (!j->sign_data_hiding_flag || !sign_hidden) ? nb_sig : (nb_sig - 1);
       uint16_t sflag = (nb_sign > 0)
-        ? (uint16_t)(get_cabac_bypass_bits(&gs.cc, nb_sign) << (16 - nb_sign))
+        ? (uint16_t)(get_cabac_bypass_bits_reg(&rc_low, rc_range, nb_sign) << (16 - nb_sign))
         : 0u;
 
       int sum_abs = 0;
@@ -1767,50 +1890,16 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
           int g1 = (int)((gt1_mask >> m) & 1u), is_fg1 = (m == fg1_idx);
           lvl = 1 + g1 + (is_fg1 ? gt2 : 0);
           if (is_fg1 ? gt2 : g1) {
-            int pfx = 0, sfx = 0, rem = 0;
-            while (pfx < 31 && get_cabac_bypass(&gs.cc)) pfx++;
-            if (pfx < 3) {
-              if (rice > 0) sfx = (int)get_cabac_bypass_bits(&gs.cc, rice);
-              rem = (pfx << rice) + sfx;
-            } else if (pfx < 31 && (pfx - 3 + rice) <= 22) {
-              int bits = pfx - 3 + rice;
-              if (bits > 0) sfx = (int)get_cabac_bypass_bits(&gs.cc, bits);
-              rem = (((1 << (pfx - 3)) + 2) << rice) + sfx;
-            }
-            lvl += rem;
-            if (lvl > (3 << rice))
-              rice = j->persistent_rice_adaptation_enabled ? (rice + 1) : ENT_MIN(rice + 1, 4);
-            if (j->persistent_rice_adaptation_enabled && !rice_init) {
-              int rinit = gs.stat_coeff[sb_type] / 4;
-              if (rem >= (3 << rinit)) gs.stat_coeff[sb_type]++;
-              else if (2 * rem < (1 << rinit) && gs.stat_coeff[sb_type] > 0) gs.stat_coeff[sb_type]--;
-              rice_init = 1;
-            }
+            lvl = ent_read_coeff_rem_reg(&rc_low, rc_range, lvl, &rice, &rice_init, sb_type,
+                                         j->persistent_rice_adaptation_enabled);
           }
         } else {
-          int pfx = 0, sfx = 0, rem = 0;
-          while (pfx < 31 && get_cabac_bypass(&gs.cc)) pfx++;
-          if (pfx < 3) {
-            if (rice > 0) sfx = (int)get_cabac_bypass_bits(&gs.cc, rice);
-            rem = (pfx << rice) + sfx;
-          } else if (pfx < 31 && (pfx - 3 + rice) <= 22) {
-            int bits = pfx - 3 + rice;
-            if (bits > 0) sfx = (int)get_cabac_bypass_bits(&gs.cc, bits);
-            rem = (((1 << (pfx - 3)) + 2) << rice) + sfx;
-          }
-          lvl = 1 + rem;
-          if (lvl > (3 << rice))
-            rice = j->persistent_rice_adaptation_enabled ? (rice + 1) : ENT_MIN(rice + 1, 4);
-          if (j->persistent_rice_adaptation_enabled && !rice_init) {
-            int rinit = gs.stat_coeff[sb_type] / 4;
-            if (rem >= (3 << rinit)) gs.stat_coeff[sb_type]++;
-            else if (2 * rem < (1 << rinit) && gs.stat_coeff[sb_type] > 0) gs.stat_coeff[sb_type]--;
-            rice_init = 1;
-          }
+          lvl = ent_read_coeff_rem_reg(&rc_low, rc_range, 1, &rice, &rice_init, sb_type,
+                                       j->persistent_rice_adaptation_enabled);
         }
         if (j->sign_data_hiding_flag && sign_hidden) {
           sum_abs += (int)lvl;
-          if (n == first_nz_cg && (sum_abs & 1)) lvl = -lvl;
+          if (m == nb_sig - 1 && (sum_abs & 1)) lvl = -lvl;
         }
         if (sflag >> 15) lvl = -lvl;
         sflag <<= 1;
@@ -1851,6 +1940,10 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       }
     }
   }
+
+  ent_low   = rc_low;
+  ent_range = rc_range;
+#undef RC_CABAC
 
   hevc_rec_tu_t tu;
   int sh_c = c_idx ? 1 : 0;
@@ -1919,6 +2012,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
         ent_rec_append(ls_sp_buf, (uint32_t)n_sp * 4u);
     }
   }
+  ent_tk_resid += tp0 - ent_prof_ticks();
 }
 
 /* ---------- Transform Unit / Tree, Intra, PCM, Coding Unit, Quadtree ---------- */
@@ -2865,6 +2959,7 @@ static int hevc_spu_ent_run_inner(const hevc_ent_job_t *j)
                               (const uint8_t *)(const void *)ls_row_qp[r], (uint32_t)gs.min_cb_w, 1);
       }
     }
+    const uint32_t td0 = ent_prof_ticks();
     if (j->is_ref_frame && j->mv_col16_out_ea) {
       int ctb16 = 1 << (gs.log2_ctb - 4);
       int w16   = gs.ctb_w * ctb16;
@@ -2880,13 +2975,33 @@ static int hevc_spu_ent_run_inner(const hevc_ent_job_t *j)
       }
     }
     spu_dma_wait(4);
+    ent_tk_dma += td0 - ent_prof_ticks();
   }
   return 0;
 }
 
 int hevc_spu_ent_run(const hevc_ent_job_t *j)
 {
+  ent_tk_resid = 0u;
+  ent_tk_bs    = 0u;
+  ent_tk_dma   = 0u;
+  const uint32_t t0 = ent_prof_ticks();
   int r = hevc_spu_ent_run_inner(j);
+  const uint32_t t1 = ent_prof_ticks();
+  if (r >= 0 && j->ent_idx == 0u && j->wpp_sync_ea != 0ULL && j->ctb_height > 0u) {
+    uint32_t ep[8] __attribute__((aligned(16)));
+    ep[0] = t0 - t1;
+    ep[1] = ent_tk_resid;
+    ep[2] = ent_tk_bs;
+    ep[3] = ent_tk_dma;
+    ep[4] = 0u;
+    ep[5] = 0u;
+    ep[6] = 0u;
+    ep[7] = 0u;
+    spu_dma_put_sync(ep,
+                     j->wpp_sync_ea + (uint64_t)j->ctb_height * sizeof(hevc_ent_wpp_sync_t) + 128ULL,
+                     32u, 1);
+  }
   if (r < 0 && r != -15 && j->entropy_coding_sync_enabled_flag && j->num_entry_points > 0u &&
       j->ent_count > 1u && j->wpp_sync_ea != 0ULL) {
     spu_dma_wait(4);

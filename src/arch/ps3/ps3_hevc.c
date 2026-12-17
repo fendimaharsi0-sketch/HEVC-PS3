@@ -36,7 +36,7 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r24 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r30 (" __DATE__ " " __TIME__ ")"
 
 /* Registration hooks inside ext/ffmpeg/libavcodec/hevc/hevcdec.c */
 extern void ff_ps3_hevc_attach(AVCodecContext *avctx,
@@ -126,6 +126,7 @@ typedef struct ps3_hevc_dec {
   uint64_t             win_spu_pack_us;
   uint64_t             win_dlv_us;
   uint64_t             win_spu_prof[7];
+  uint64_t             win_ent_prof[6];
   uint32_t             total_frames;
   uint32_t             win_frames;
   uint32_t             stat_warmup_frames;
@@ -242,8 +243,19 @@ static hevc_cell_pool_t *cell_pool_create(int w, int h)
   int nslots = (w >= 1280) ? 6 : HEVC_CELL_POOL_SLOTS;
   sys_mem_addr_t sys_addr = 0;
   size_t tot_sz = 0;
+  struct {
+    uint32_t total;
+    uint32_t avail;
+  } mi_sys = { 0, 0 };
+  Lv2Syscall1(352, (uint64_t)&mi_sys);
+
   while (nslots >= 4) {
     tot_sz = HEVC_MB_ROUND_UP(slot_sz * (size_t)nslots);
+    /* Preserve >= 8MB GameOS system RAM headroom so LOW_MEM_LOW_WATER (5MB) is not breached */
+    if (nslots > 4 && mi_sys.avail < (uint32_t)(tot_sz + (8u << 20))) {
+      nslots -= 2;
+      continue;
+    }
     if (sysMemoryAllocate(tot_sz, SYS_MEMORY_PAGE_SIZE_1M, &sys_addr) == 0)
       break;
     sys_addr = 0;
@@ -663,6 +675,12 @@ static int ps3_hevc_spu_ent_cb(void *opaque, const void *raw_desc)
   int64_t t0 = arch_get_ts();
   int r = ps3_hevc_spu_ent_frame(hd->spu, &job, d->entries, d->num_entry_points, d->sl);
   hd->win_spu_ent_us += (uint64_t)(arch_get_ts() - t0);
+  if (r == 0) {
+    uint32_t ep[6];
+    ps3_hevc_spu_get_ent_prof(hd->spu, ep);
+    for (int i = 0; i < 6; i++)
+      hd->win_ent_prof[i] += ep[i];
+  }
   return r;
 }
 
@@ -800,6 +818,23 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
         sp_putl / 10u, sp_putl % 10u,
         sp_ctus);
 
+  uint32_t ep_tot   = (uint32_t)((hd->win_ent_prof[0] / hd->win_frames) / tb_per_x10);
+  uint32_t ep_resid = (uint32_t)((hd->win_ent_prof[1] / hd->win_frames) / tb_per_x10);
+  uint32_t ep_bs    = (uint32_t)((hd->win_ent_prof[2] / hd->win_frames) / tb_per_x10);
+  uint32_t ep_dma   = (uint32_t)((hd->win_ent_prof[3] / hd->win_frames) / tb_per_x10);
+  uint64_t ep_sub   = hd->win_ent_prof[1] + hd->win_ent_prof[2] + hd->win_ent_prof[3];
+  uint32_t ep_rest  = (hd->win_ent_prof[0] > ep_sub)
+                      ? (uint32_t)(((hd->win_ent_prof[0] - ep_sub) / hd->win_frames) / tb_per_x10)
+                      : 0u;
+
+  TRACE(TRACE_INFO, "PS3_HEVC",
+        "[ENT_PROF] ent0: tot=%u.%u resid=%u.%u bs=%u.%u dma=%u.%u rest=%u.%u",
+        ep_tot / 10u, ep_tot % 10u,
+        ep_resid / 10u, ep_resid % 10u,
+        ep_bs / 10u, ep_bs % 10u,
+        ep_dma / 10u, ep_dma % 10u,
+        ep_rest / 10u, ep_rest % 10u);
+
   hd->win_start_us            = now;
   hd->win_start_tb            = now_tb;
   hd->win_frames              = 0;
@@ -812,6 +847,7 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
   hd->win_spu_wait_us         = 0;
   hd->win_dlv_us              = 0;
   memset(hd->win_spu_prof, 0, sizeof(hd->win_spu_prof));
+  memset(hd->win_ent_prof, 0, sizeof(hd->win_ent_prof));
   ff_hevc_ppc_prof.intra_tb   = 0;
   ff_hevc_ppc_prof.mc_tb      = 0;
   ff_hevc_ppc_prof.mc_px_tb   = 0;

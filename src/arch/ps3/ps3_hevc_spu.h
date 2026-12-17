@@ -191,6 +191,7 @@ int ps3_hevc_spu_recon_frame(ps3_hevc_spu_pool_t *pool,
                              const ps3_hevc_spu_recon_desc_t *desc);
 
 void ps3_hevc_spu_get_recon_prof(const ps3_hevc_spu_pool_t *pool, uint32_t out_ticks[7]);
+void ps3_hevc_spu_get_ent_prof(const ps3_hevc_spu_pool_t *pool, uint32_t out_ticks[6]);
 
 void ps3_hevc_spu_pack_rsx(ps3_hevc_spu_pool_t *pool,
                            uint32_t width, uint32_t height,
