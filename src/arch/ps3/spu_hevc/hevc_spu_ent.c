@@ -407,7 +407,7 @@ static inline uint32_t ent_prof_ticks(void)
 #endif
 }
 
-static uint32_t ent_tk_resid, ent_tk_bs, ent_tk_dma;
+static uint32_t ent_tk_resid, ent_tk_bs, ent_tk_dma, ent_tk_wpp;
 
 typedef struct ent_cabac {
   int32_t range;
@@ -761,6 +761,21 @@ static const uint8_t *ent_skip_bytes(ent_cabac_t *c, int n)
 }
 
 #define GET_CABAC(ctx) get_cabac(&gs.cc, &gs.cabac_state[ctx])
+#define RC_LOAD()         int32_t rc_low = ent_low, rc_range = ent_range
+#define RC_FLUSH()        do { ent_low = rc_low; ent_range = rc_range; } while (0)
+#define RC_SYNC()         do { rc_low = ent_low; rc_range = ent_range; } while (0)
+#define RC_CABAC(ctx)     get_cabac_reg(&rc_low, &rc_range, &gs.cabac_state[ctx])
+#define RC_CABAC_R(l,r,c) get_cabac_reg((l), (r), &gs.cabac_state[c])
+#define RC_BYPASS_R(l,r)  get_cabac_bypass_reg((l), *(r))
+#define RC_BYPASS_BITS_R(l,r,n) get_cabac_bypass_bits_reg((l), *(r), (n))
+
+static inline void fill_u8_span(uint8_t *dst, uint8_t val, int len)
+{
+  if (len == 1) { dst[0] = val; return; }
+  if (len == 2) { dst[0] = val; dst[1] = val; return; }
+  if (len == 4) { dst[0] = val; dst[1] = val; dst[2] = val; dst[3] = val; return; }
+  for (int i = 0; i < len; i++) dst[i] = val;
+}
 
 static void cabac_init_state(void)
 {
@@ -1085,11 +1100,13 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
   int xA0 = x0 - 1, yA0 = y0 + nPbH;
   int xB2 = x0 - 1, yB2 = y0 - 1;
 
-  const hevc_ent_mvf_t *mA1 = mvf_at(xA1 >> 2, yA1 >> 2);
+  const hevc_ent_mvf_t *mA1 = NULL;
   int avA1 = 0;
-  if (!((!singleMCL && part_idx == 1 && (pm == PART_Nx2N || pm == PART_nLx2N || pm == PART_nRx2N)) ||
+  if (gs.na_left &&
+      !((!singleMCL && part_idx == 1 && (pm == PART_Nx2N || pm == PART_nLx2N || pm == PART_nRx2N)) ||
         is_diff_mer(xA1, yA1, x0, y0))) {
-    avA1 = gs.na_left && mA1->pred_flag != HEVC_ENT_PF_INTRA;
+    mA1 = mvf_at(xA1 >> 2, yA1 >> 2);
+    avA1 = (mA1->pred_flag != HEVC_ENT_PF_INTRA);
     if (avA1) {
       cand[nb_cand] = *mA1;
       if (merge_idx == 0) { goto done; }
@@ -1097,11 +1114,13 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
     }
   }
 
-  const hevc_ent_mvf_t *mB1 = mvf_at(xB1 >> 2, yB1 >> 2);
+  const hevc_ent_mvf_t *mB1 = NULL;
   int avB1 = 0;
-  if (!((!singleMCL && part_idx == 1 && (pm == PART_2NxN || pm == PART_2NxnU || pm == PART_2NxnD)) ||
+  if (gs.na_up &&
+      !((!singleMCL && part_idx == 1 && (pm == PART_2NxN || pm == PART_2NxnU || pm == PART_2NxnD)) ||
         is_diff_mer(xB1, yB1, x0, y0))) {
-    avB1 = gs.na_up && mB1->pred_flag != HEVC_ENT_PF_INTRA;
+    mB1 = mvf_at(xB1 >> 2, yB1 >> 2);
+    avB1 = (mB1->pred_flag != HEVC_ENT_PF_INTRA);
     if (avB1 && !(avA1 && compare_mv_ref_idx(mB1, mA1))) {
       cand[nb_cand] = *mB1;
       if (merge_idx == nb_cand) { goto done; }
@@ -1195,9 +1214,8 @@ done:
     out_mv->pred_flag = HEVC_ENT_PF_L0;
 }
 
-static int mv_mp_mx(int x_pu, int y_pu, int pred_list, hevc_ent_mv_t *mv, int ref_curr, int ref_idx)
+static inline int mv_mp_mx_p(const hevc_ent_mvf_t *m, int pred_list, hevc_ent_mv_t *mv, int ref_curr, int ref_idx)
 {
-  const hevc_ent_mvf_t *m = mvf_at(x_pu, y_pu);
   if (m->pred_flag & (1 << pred_list)) {
     int ri = pred_list ? m->ref_idx1 : m->ref_idx0;
     if (gs.j->rpl[pred_list].list[ri] == gs.j->rpl[ref_curr].list[ref_idx]) {
@@ -1208,9 +1226,8 @@ static int mv_mp_mx(int x_pu, int y_pu, int pred_list, hevc_ent_mv_t *mv, int re
   return 0;
 }
 
-static int mv_mp_mx_lt(int x_pu, int y_pu, int pred_list, hevc_ent_mv_t *mv, int ref_curr, int ref_idx)
+static inline int mv_mp_mx_lt_p(const hevc_ent_mvf_t *m, int pred_list, hevc_ent_mv_t *mv, int ref_curr, int ref_idx)
 {
-  const hevc_ent_mvf_t *m = mvf_at(x_pu, y_pu);
   if (m->pred_flag & (1 << pred_list)) {
     int ri = pred_list ? m->ref_idx1 : m->ref_idx0;
     int cur_lt = gs.j->rpl[ref_curr].is_lt[ref_idx];
@@ -1243,50 +1260,68 @@ static void luma_mv_mvp_mode_lx(int x0, int y0, int nPbW, int nPbH,
   int avA = 1, avB = 1, scaledA = 0;
 
   int xA0 = x0 - 1, yA0 = y0 + nPbH;
-  int is_a0 = gs.na_bl && yA0 < gs.height && z_scan_block_avail(x0, y0, xA0, yA0) &&
-              mvf_at(xA0 >> 2, yA0 >> 2)->pred_flag != HEVC_ENT_PF_INTRA;
+  const hevc_ent_mvf_t *mA0 = NULL;
+  if (gs.na_bl && yA0 < gs.height && z_scan_block_avail(x0, y0, xA0, yA0)) {
+    const hevc_ent_mvf_t *t = mvf_at(xA0 >> 2, yA0 >> 2);
+    if (t->pred_flag != HEVC_ENT_PF_INTRA) mA0 = t;
+  }
   int xA1 = x0 - 1, yA1 = y0 + nPbH - 1;
-  int is_a1 = gs.na_left && mvf_at(xA1 >> 2, yA1 >> 2)->pred_flag != HEVC_ENT_PF_INTRA;
+  const hevc_ent_mvf_t *mA1 = NULL;
+  if (gs.na_left) {
+    const hevc_ent_mvf_t *t = mvf_at(xA1 >> 2, yA1 >> 2);
+    if (t->pred_flag != HEVC_ENT_PF_INTRA) mA1 = t;
+  }
 
-  if (is_a0 || is_a1) scaledA = 1;
-  if (is_a0) {
-    if (mv_mp_mx(xA0 >> 2, yA0 >> 2, p0, &mxA, ref_curr, ref_idx)) goto b_cand;
-    if (mv_mp_mx(xA0 >> 2, yA0 >> 2, p1, &mxA, ref_curr, ref_idx)) goto b_cand;
+  if (mA0 || mA1) scaledA = 1;
+  if (mA0) {
+    if (mv_mp_mx_p(mA0, p0, &mxA, ref_curr, ref_idx)) goto b_cand;
+    if (mv_mp_mx_p(mA0, p1, &mxA, ref_curr, ref_idx)) goto b_cand;
   }
-  if (is_a1) {
-    if (mv_mp_mx(xA1 >> 2, yA1 >> 2, p0, &mxA, ref_curr, ref_idx)) goto b_cand;
-    if (mv_mp_mx(xA1 >> 2, yA1 >> 2, p1, &mxA, ref_curr, ref_idx)) goto b_cand;
+  if (mA1) {
+    if (mv_mp_mx_p(mA1, p0, &mxA, ref_curr, ref_idx)) goto b_cand;
+    if (mv_mp_mx_p(mA1, p1, &mxA, ref_curr, ref_idx)) goto b_cand;
   }
-  if (is_a0) {
-    if (mv_mp_mx_lt(xA0 >> 2, yA0 >> 2, p0, &mxA, ref_curr, ref_idx)) goto b_cand;
-    if (mv_mp_mx_lt(xA0 >> 2, yA0 >> 2, p1, &mxA, ref_curr, ref_idx)) goto b_cand;
+  if (mA0) {
+    if (mv_mp_mx_lt_p(mA0, p0, &mxA, ref_curr, ref_idx)) goto b_cand;
+    if (mv_mp_mx_lt_p(mA0, p1, &mxA, ref_curr, ref_idx)) goto b_cand;
   }
-  if (is_a1) {
-    if (mv_mp_mx_lt(xA1 >> 2, yA1 >> 2, p0, &mxA, ref_curr, ref_idx)) goto b_cand;
-    if (mv_mp_mx_lt(xA1 >> 2, yA1 >> 2, p1, &mxA, ref_curr, ref_idx)) goto b_cand;
+  if (mA1) {
+    if (mv_mp_mx_lt_p(mA1, p0, &mxA, ref_curr, ref_idx)) goto b_cand;
+    if (mv_mp_mx_lt_p(mA1, p1, &mxA, ref_curr, ref_idx)) goto b_cand;
   }
   avA = 0;
 
 b_cand:;
   int xB0 = x0 + nPbW, yB0 = y0 - 1;
-  int is_b0 = gs.na_ur_sap && xB0 < gs.width && z_scan_block_avail(x0, y0, xB0, yB0) &&
-              mvf_at(xB0 >> 2, yB0 >> 2)->pred_flag != HEVC_ENT_PF_INTRA;
+  const hevc_ent_mvf_t *mB0 = NULL;
+  if (gs.na_ur_sap && xB0 < gs.width && z_scan_block_avail(x0, y0, xB0, yB0)) {
+    const hevc_ent_mvf_t *t = mvf_at(xB0 >> 2, yB0 >> 2);
+    if (t->pred_flag != HEVC_ENT_PF_INTRA) mB0 = t;
+  }
   int xB1 = x0 + nPbW - 1, yB1 = y0 - 1;
-  int is_b1 = gs.na_up && mvf_at(xB1 >> 2, yB1 >> 2)->pred_flag != HEVC_ENT_PF_INTRA;
+  const hevc_ent_mvf_t *mB1 = NULL;
+  if (gs.na_up) {
+    const hevc_ent_mvf_t *t = mvf_at(xB1 >> 2, yB1 >> 2);
+    if (t->pred_flag != HEVC_ENT_PF_INTRA) mB1 = t;
+  }
   int xB2 = x0 - 1, yB2 = y0 - 1;
-  int is_b2 = gs.na_ul && mvf_at(xB2 >> 2, yB2 >> 2)->pred_flag != HEVC_ENT_PF_INTRA;
+  const hevc_ent_mvf_t *mB2 = NULL;
+  if (gs.na_ul) {
+    const hevc_ent_mvf_t *t = mvf_at(xB2 >> 2, yB2 >> 2);
+    if (t->pred_flag != HEVC_ENT_PF_INTRA) mB2 = t;
+  }
 
-  if (is_b0) {
-    if (mv_mp_mx(xB0 >> 2, yB0 >> 2, p0, &mxB, ref_curr, ref_idx)) goto scalef;
-    if (mv_mp_mx(xB0 >> 2, yB0 >> 2, p1, &mxB, ref_curr, ref_idx)) goto scalef;
+  if (mB0) {
+    if (mv_mp_mx_p(mB0, p0, &mxB, ref_curr, ref_idx)) goto scalef;
+    if (mv_mp_mx_p(mB0, p1, &mxB, ref_curr, ref_idx)) goto scalef;
   }
-  if (is_b1) {
-    if (mv_mp_mx(xB1 >> 2, yB1 >> 2, p0, &mxB, ref_curr, ref_idx)) goto scalef;
-    if (mv_mp_mx(xB1 >> 2, yB1 >> 2, p1, &mxB, ref_curr, ref_idx)) goto scalef;
+  if (mB1) {
+    if (mv_mp_mx_p(mB1, p0, &mxB, ref_curr, ref_idx)) goto scalef;
+    if (mv_mp_mx_p(mB1, p1, &mxB, ref_curr, ref_idx)) goto scalef;
   }
-  if (is_b2) {
-    if (mv_mp_mx(xB2 >> 2, yB2 >> 2, p0, &mxB, ref_curr, ref_idx)) goto scalef;
-    if (mv_mp_mx(xB2 >> 2, yB2 >> 2, p1, &mxB, ref_curr, ref_idx)) goto scalef;
+  if (mB2) {
+    if (mv_mp_mx_p(mB2, p0, &mxB, ref_curr, ref_idx)) goto scalef;
+    if (mv_mp_mx_p(mB2, p1, &mxB, ref_curr, ref_idx)) goto scalef;
   }
   avB = 0;
 
@@ -1294,17 +1329,17 @@ scalef:
   if (!scaledA) {
     if (avB) { avA = 1; mxA = mxB; }
     avB = 0;
-    if (is_b0) {
-      avB = mv_mp_mx_lt(xB0 >> 2, yB0 >> 2, p0, &mxB, ref_curr, ref_idx);
-      if (!avB) avB = mv_mp_mx_lt(xB0 >> 2, yB0 >> 2, p1, &mxB, ref_curr, ref_idx);
+    if (mB0) {
+      avB = mv_mp_mx_lt_p(mB0, p0, &mxB, ref_curr, ref_idx);
+      if (!avB) avB = mv_mp_mx_lt_p(mB0, p1, &mxB, ref_curr, ref_idx);
     }
-    if (is_b1 && !avB) {
-      avB = mv_mp_mx_lt(xB1 >> 2, yB1 >> 2, p0, &mxB, ref_curr, ref_idx);
-      if (!avB) avB = mv_mp_mx_lt(xB1 >> 2, yB1 >> 2, p1, &mxB, ref_curr, ref_idx);
+    if (mB1 && !avB) {
+      avB = mv_mp_mx_lt_p(mB1, p0, &mxB, ref_curr, ref_idx);
+      if (!avB) avB = mv_mp_mx_lt_p(mB1, p1, &mxB, ref_curr, ref_idx);
     }
-    if (is_b2 && !avB) {
-      avB = mv_mp_mx_lt(xB2 >> 2, yB2 >> 2, p0, &mxB, ref_curr, ref_idx);
-      if (!avB) avB = mv_mp_mx_lt(xB2 >> 2, yB2 >> 2, p1, &mxB, ref_curr, ref_idx);
+    if (mB2 && !avB) {
+      avB = mv_mp_mx_lt_p(mB2, p0, &mxB, ref_curr, ref_idx);
+      if (!avB) avB = mv_mp_mx_lt_p(mB2, p1, &mxB, ref_curr, ref_idx);
     }
   }
 
@@ -1418,55 +1453,56 @@ static void deblocking_boundary_strengths(int x0, int y0, int log2_tr_sz)
 
 /* ---------- HEVC CABAC Syntax Elements ---------- */
 
-static inline int ent_sao_merge_flag_decode(void)   { return GET_CABAC(SAO_MERGE_FLAG_OFFSET); }
-static inline int ent_sao_type_idx_decode(void)
+static inline __attribute__((always_inline)) int ent_sao_merge_flag_decode_r(int32_t *p_low, int32_t *p_range)
 {
-  if (!GET_CABAC(SAO_TYPE_IDX_OFFSET)) return 0;
-  return get_cabac_bypass(&gs.cc) ? HEVC_SAO_EDGE : HEVC_SAO_BAND;
+  return RC_CABAC_R(p_low, p_range, SAO_MERGE_FLAG_OFFSET);
 }
-static inline int ent_sao_band_pos_decode(void)
+static inline __attribute__((always_inline)) int ent_sao_type_idx_decode_r(int32_t *p_low, int32_t *p_range)
 {
-  int v = get_cabac_bypass(&gs.cc);
-  for (int i = 0; i < 4; i++) v = (v << 1) | get_cabac_bypass(&gs.cc);
-  return v;
+  if (!RC_CABAC_R(p_low, p_range, SAO_TYPE_IDX_OFFSET)) return 0;
+  return RC_BYPASS_R(p_low, p_range) ? HEVC_SAO_EDGE : HEVC_SAO_BAND;
 }
-static inline int ent_sao_offset_abs_decode(int bd)
+static inline __attribute__((always_inline)) int ent_sao_band_pos_decode_r(int32_t *p_low, int32_t *p_range)
+{
+  return (int)RC_BYPASS_BITS_R(p_low, p_range, 5);
+}
+static inline __attribute__((always_inline)) int ent_sao_offset_abs_decode_r(int32_t *p_low, int32_t *p_range, int bd)
 {
   int i = 0, len = (1 << (ENT_MIN(bd, 10) - 5)) - 1;
-  while (i < len && get_cabac_bypass(&gs.cc)) i++;
+  while (i < len && RC_BYPASS_R(p_low, p_range)) i++;
   return i;
 }
-static inline int ent_sao_eo_class_decode(void)
+static inline __attribute__((always_inline)) int ent_sao_eo_class_decode_r(int32_t *p_low, int32_t *p_range)
 {
-  int r = get_cabac_bypass(&gs.cc) << 1;
-  return r | get_cabac_bypass(&gs.cc);
+  return (int)RC_BYPASS_BITS_R(p_low, p_range, 2);
 }
 
-static inline int ent_skip_flag_decode(int x0b, int y0b, int x_cb, int y_cb)
+static inline __attribute__((always_inline)) int ent_skip_flag_decode_r(int32_t *p_low, int32_t *p_range,
+                                                                        int x0b, int y0b, int x_cb, int y_cb)
 {
   int inc = 0;
   if (gs.ctb_left_flag || x0b) inc  = !!skip_at_cb(x_cb - 1, y_cb);
   if (gs.ctb_up_flag   || y0b) inc += !!skip_at_cb(x_cb, y_cb - 1);
-  return GET_CABAC(SKIP_FLAG_OFFSET + inc);
+  return RC_CABAC_R(p_low, p_range, SKIP_FLAG_OFFSET + inc);
 }
 
-static int ent_cu_qp_delta_abs(void)
+static inline __attribute__((always_inline)) int ent_cu_qp_delta_abs_r(int32_t *p_low, int32_t *p_range)
 {
   int pfx = 0, sfx = 0, inc = 0;
-  while (pfx < 5 && GET_CABAC(CU_QP_DELTA_OFFSET + inc)) { pfx++; inc = 1; }
+  while (pfx < 5 && RC_CABAC_R(p_low, p_range, CU_QP_DELTA_OFFSET + inc)) { pfx++; inc = 1; }
   if (pfx >= 5) {
     int k = 0;
-    while (k < 7 && get_cabac_bypass(&gs.cc)) { sfx += 1 << k; k++; }
+    while (k < 7 && RC_BYPASS_R(p_low, p_range)) { sfx += 1 << k; k++; }
     if (k == 7) return -1;
-    while (k--) sfx += get_cabac_bypass(&gs.cc) << k;
+    if (k > 0) sfx += (int)RC_BYPASS_BITS_R(p_low, p_range, k);
   }
   return pfx + sfx;
 }
 
-static int ent_cu_chroma_qp_offset_idx(int len_m1)
+static inline __attribute__((always_inline)) int ent_cu_chroma_qp_offset_idx_r(int32_t *p_low, int32_t *p_range, int len_m1)
 {
   int cmax = ENT_MAX(5, len_m1), i = 0;
-  while (i < cmax && GET_CABAC(CU_CHROMA_QP_OFFSET_IDX_OFFSET)) i++;
+  while (i < cmax && RC_CABAC_R(p_low, p_range, CU_CHROMA_QP_OFFSET_IDX_OFFSET)) i++;
   return i;
 }
 
@@ -1484,72 +1520,69 @@ static inline int ent_split_cu_flag_decode(int cb_depth, int x0, int y0)
   return GET_CABAC(SPLIT_CODING_UNIT_FLAG_OFFSET + inc);
 }
 
-static int ent_part_mode_decode(int log2_cb_size)
+static inline __attribute__((always_inline)) int ent_part_mode_decode_r(int32_t *p_low, int32_t *p_range, int log2_cb_size)
 {
-  if (GET_CABAC(PART_MODE_OFFSET))
+  if (RC_CABAC_R(p_low, p_range, PART_MODE_OFFSET))
     return PART_2Nx2N;
   if (log2_cb_size == gs.log2_min_cb) {
     if (gs.cu_pred_mode == MODE_INTRA) return PART_NxN;
-    if (GET_CABAC(PART_MODE_OFFSET + 1)) return PART_2NxN;
+    if (RC_CABAC_R(p_low, p_range, PART_MODE_OFFSET + 1)) return PART_2NxN;
     if (log2_cb_size == 3) return PART_Nx2N;
-    if (GET_CABAC(PART_MODE_OFFSET + 2)) return PART_Nx2N;
+    if (RC_CABAC_R(p_low, p_range, PART_MODE_OFFSET + 2)) return PART_Nx2N;
     return PART_NxN;
   }
   if (!gs.j->amp_enabled) {
-    return GET_CABAC(PART_MODE_OFFSET + 1) ? PART_2NxN : PART_Nx2N;
+    return RC_CABAC_R(p_low, p_range, PART_MODE_OFFSET + 1) ? PART_2NxN : PART_Nx2N;
   }
-  if (GET_CABAC(PART_MODE_OFFSET + 1)) {
-    if (GET_CABAC(PART_MODE_OFFSET + 3)) return PART_2NxN;
-    return get_cabac_bypass(&gs.cc) ? PART_2NxnD : PART_2NxnU;
+  if (RC_CABAC_R(p_low, p_range, PART_MODE_OFFSET + 1)) {
+    if (RC_CABAC_R(p_low, p_range, PART_MODE_OFFSET + 3)) return PART_2NxN;
+    return RC_BYPASS_R(p_low, p_range) ? PART_2NxnD : PART_2NxnU;
   }
-  if (GET_CABAC(PART_MODE_OFFSET + 3)) return PART_Nx2N;
-  return get_cabac_bypass(&gs.cc) ? PART_nRx2N : PART_nLx2N;
+  if (RC_CABAC_R(p_low, p_range, PART_MODE_OFFSET + 3)) return PART_Nx2N;
+  return RC_BYPASS_R(p_low, p_range) ? PART_nRx2N : PART_nLx2N;
 }
 
-static inline int ent_mpm_idx_decode(void)
+static inline __attribute__((always_inline)) int ent_mpm_idx_decode_r(int32_t *p_low, int32_t *p_range)
 {
   int i = 0;
-  while (i < 2 && get_cabac_bypass(&gs.cc)) i++;
+  while (i < 2 && RC_BYPASS_R(p_low, p_range)) i++;
   return i;
 }
 
-static inline int ent_rem_intra_luma_pred_mode_decode(void)
+static inline __attribute__((always_inline)) int ent_rem_intra_luma_pred_mode_decode_r(int32_t *p_low, int32_t *p_range)
 {
-  int v = get_cabac_bypass(&gs.cc);
-  for (int i = 0; i < 4; i++) v = (v << 1) | get_cabac_bypass(&gs.cc);
-  return v;
+  return (int)RC_BYPASS_BITS_R(p_low, p_range, 5);
 }
 
-static inline int ent_intra_chroma_pred_mode_decode(void)
+static inline __attribute__((always_inline)) int ent_intra_chroma_pred_mode_decode_r(int32_t *p_low, int32_t *p_range)
 {
-  if (!GET_CABAC(INTRA_CHROMA_PRED_MODE_OFFSET)) return 4;
-  int r = get_cabac_bypass(&gs.cc) << 1;
-  return r | get_cabac_bypass(&gs.cc);
+  if (!RC_CABAC_R(p_low, p_range, INTRA_CHROMA_PRED_MODE_OFFSET)) return 4;
+  return (int)RC_BYPASS_BITS_R(p_low, p_range, 2);
 }
 
-static inline int ent_merge_idx_decode(void)
+static inline __attribute__((always_inline)) int ent_merge_idx_decode_r(int32_t *p_low, int32_t *p_range)
 {
-  int i = GET_CABAC(MERGE_IDX_OFFSET);
+  int i = RC_CABAC_R(p_low, p_range, MERGE_IDX_OFFSET);
   if (i != 0) {
-    while (i < (int)gs.j->max_num_merge_cand - 1 && get_cabac_bypass(&gs.cc))
+    while (i < (int)gs.j->max_num_merge_cand - 1 && RC_BYPASS_R(p_low, p_range))
       i++;
   }
   return i;
 }
 
-static inline int ent_inter_pred_idc_decode(int nPbW, int nPbH)
+static inline __attribute__((always_inline)) int ent_inter_pred_idc_decode_r(int32_t *p_low, int32_t *p_range, int nPbW, int nPbH)
 {
-  if (nPbW + nPbH == 12) return GET_CABAC(INTER_PRED_IDC_OFFSET + 4);
-  if (GET_CABAC(INTER_PRED_IDC_OFFSET + gs.ct_depth)) return PRED_BI;
-  return GET_CABAC(INTER_PRED_IDC_OFFSET + 4);
+  if (nPbW + nPbH == 12) return RC_CABAC_R(p_low, p_range, INTER_PRED_IDC_OFFSET + 4);
+  if (RC_CABAC_R(p_low, p_range, INTER_PRED_IDC_OFFSET + gs.ct_depth)) return PRED_BI;
+  return RC_CABAC_R(p_low, p_range, INTER_PRED_IDC_OFFSET + 4);
 }
 
-static inline int ent_ref_idx_lx_decode(int nb_refs)
+static inline __attribute__((always_inline)) int ent_ref_idx_lx_decode_r(int32_t *p_low, int32_t *p_range, int nb_refs)
 {
   int i = 0, max = nb_refs - 1, max_ctx = ENT_MIN(max, 2);
-  while (i < max_ctx && GET_CABAC(REF_IDX_L0_OFFSET + i)) i++;
+  while (i < max_ctx && RC_CABAC_R(p_low, p_range, REF_IDX_L0_OFFSET + i)) i++;
   if (i == 2) {
-    while (i < max && get_cabac_bypass(&gs.cc)) i++;
+    while (i < max && RC_BYPASS_R(p_low, p_range)) i++;
   }
   return i;
 }
@@ -1647,7 +1680,6 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
   const uint32_t tp0 = ent_prof_ticks();
   int32_t rc_low   = ent_low;
   int32_t rc_range = ent_range;
-#define RC_CABAC(ctx) get_cabac_reg(&rc_low, &rc_range, &gs.cabac_state[ctx])
   static const uint8_t level_scale[6] = { 40, 45, 51, 57, 64, 72 };
   static const int qp_c[14] = { 29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37 };
   static const uint8_t rem6[76] = {
@@ -1752,13 +1784,20 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
 
   const int use_fast_dq = (!gs.cu_tq_bypass && !scale_mat);
   const int32_t scale16 = scale << 4;
-  const int fast_s32 = (scale <= 16383);
+  const int fast_s32 = ((uint32_t)scale <= 16383u);
   int32_t dq_lut[5] = { 0 };
   if (use_fast_dq) {
-    dq_lut[0] = (int32_t)ent_clip_i16((int32_t)(((-2 * (int64_t)scale16) + add) >> shift));
-    dq_lut[1] = (int32_t)ent_clip_i16((int32_t)(((-1 * (int64_t)scale16) + add) >> shift));
-    dq_lut[3] = (int32_t)ent_clip_i16((int32_t)((((int64_t)scale16) + add) >> shift));
-    dq_lut[4] = (int32_t)ent_clip_i16((int32_t)(((2 * (int64_t)scale16) + add) >> shift));
+    if (fast_s32) {
+      dq_lut[0] = (int32_t)ent_clip_i16(((-2 * scale16) + add) >> shift);
+      dq_lut[1] = (int32_t)ent_clip_i16(((-scale16) + add) >> shift);
+      dq_lut[3] = (int32_t)ent_clip_i16((scale16 + add) >> shift);
+      dq_lut[4] = (int32_t)ent_clip_i16(((2 * scale16) + add) >> shift);
+    } else {
+      dq_lut[0] = (int32_t)ent_clip_i16((int32_t)(((-2 * (int64_t)scale16) + add) >> shift));
+      dq_lut[1] = (int32_t)ent_clip_i16((int32_t)(((-1 * (int64_t)scale16) + add) >> shift));
+      dq_lut[3] = (int32_t)ent_clip_i16((int32_t)((((int64_t)scale16) + add) >> shift));
+      dq_lut[4] = (int32_t)ent_clip_i16((int32_t)(((2 * (int64_t)scale16) + add) >> shift));
+    }
   }
 
   for (int i = num_last_sub; i >= 0; i--) {
@@ -1793,32 +1832,32 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
     if (y_cg < max_cg) prev_sig += (int)(((cg_mask >> (cg_bit + 1)) & 1ULL) << 1);
 
     if (sig_cg && n_end >= 0) {
-      static const uint8_t sig_ctx_lut[3][6][16] = {
+      #define SIG16(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15) ( \
+        ((uint64_t)(a0)  <<  0) | ((uint64_t)(a1)  <<  4) | ((uint64_t)(a2)  <<  8) | ((uint64_t)(a3)  << 12) | \
+        ((uint64_t)(a4)  << 16) | ((uint64_t)(a5)  << 20) | ((uint64_t)(a6)  << 24) | ((uint64_t)(a7)  << 28) | \
+        ((uint64_t)(a8)  << 32) | ((uint64_t)(a9)  << 36) | ((uint64_t)(a10) << 40) | ((uint64_t)(a11) << 44) | \
+        ((uint64_t)(a12) << 48) | ((uint64_t)(a13) << 52) | ((uint64_t)(a14) << 56) | ((uint64_t)(a15) << 60))
+      static const uint64_t sig_ctx_p[3][4] = {
         { /* SCAN_DIAG */
-          { 0,2,1,6, 3,4,7,6, 4,5,7,8, 5,8,8,8 },
-          { 1,1,1,1, 1,1,0,0, 0,0,0,0, 0,0,0,0 },
-          { 2,1,2,0, 1,2,0,0, 1,2,0,0, 1,0,0,0 },
-          { 2,2,1,2, 1,0,2,1, 0,0,1,0, 0,0,0,0 },
-          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
-          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
+          SIG16(0,2,1,6, 3,4,7,6, 4,5,7,8, 5,8,8,8),
+          SIG16(1,1,1,1, 1,1,0,0, 0,0,0,0, 0,0,0,0),
+          SIG16(2,1,2,0, 1,2,0,0, 1,2,0,0, 1,0,0,0),
+          SIG16(2,2,1,2, 1,0,2,1, 0,0,1,0, 0,0,0,0),
         },
         { /* SCAN_HORIZ */
-          { 0,1,4,5, 2,3,4,5, 6,6,8,8, 7,7,8,8 },
-          { 1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0 },
-          { 2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0 },
-          { 2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0 },
-          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
-          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
+          SIG16(0,1,4,5, 2,3,4,5, 6,6,8,8, 7,7,8,8),
+          SIG16(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
+          SIG16(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
+          SIG16(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
         },
         { /* SCAN_VERT */
-          { 0,2,6,7, 1,3,6,7, 4,4,8,8, 5,5,8,8 },
-          { 1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0 },
-          { 2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0 },
-          { 2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0 },
-          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
-          { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 },
+          SIG16(0,2,6,7, 1,3,6,7, 4,4,8,8, 5,5,8,8),
+          SIG16(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
+          SIG16(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
+          SIG16(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
         },
       };
+      #undef SIG16
       int cmp_row;
       int scf = c_idx ? 27 : 0;
       if (j->transform_skip_context_enabled && (tskip || gs.cu_tq_bypass)) {
@@ -1835,11 +1874,20 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
           scf += (log2_tr_sz == 3) ? 9 : 12;
         }
       }
-      const uint8_t *sig_ctx_n = sig_ctx_lut[scan_idx][cmp_row];
       uint8_t *scf_state = &gs.cabac_state[SIGNIFICANT_COEFF_FLAG_OFFSET + scf];
-      for (int n = n_end; n > 0; n--) {
-        if (get_cabac_reg(&rc_low, &rc_range, &scf_state[sig_ctx_n[n]]))
-          sig_idx[nb_sig++] = (uint8_t)n;
+      if (cmp_row >= 4) {
+        uint8_t s_loc = scf_state[2];
+        for (int n = n_end; n > 0; n--) {
+          if (get_cabac_reg(&rc_low, &rc_range, &s_loc))
+            sig_idx[nb_sig++] = (uint8_t)n;
+        }
+        scf_state[2] = s_loc;
+      } else {
+        uint64_t sc_cur = sig_ctx_p[scan_idx][cmp_row] << ((15 - n_end) * 4);
+        for (int n = n_end; n > 0; n--, sc_cur <<= 4) {
+          if (get_cabac_reg(&rc_low, &rc_range, &scf_state[(uint32_t)(sc_cur >> 60)]))
+            sig_idx[nb_sig++] = (uint8_t)n;
+        }
       }
       if (nb_sig > 0) implicit_nz = 0;
       if (implicit_nz == 0) {
@@ -1866,11 +1914,11 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       int gt2 = 0;
       uint32_t gt1_mask = 0;
       int g1_lim = (nb_sig > 8) ? 8 : nb_sig;
+      uint8_t *const g1_base = &gs.cabac_state[COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + (ctx_set << 2) + (c_idx ? 16 : 0)];
       for (int m = 0; m < g1_lim; m++) {
-        int inc = (ctx_set << 2) + greater1_ctx + (c_idx ? 16 : 0);
-        int g1 = RC_CABAC(COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + inc);
+        int g1 = get_cabac_reg(&rc_low, &rc_range, &g1_base[greater1_ctx]);
         gt1_mask |= ((uint32_t)g1 << m);
-        greater1_ctx = g1 ? 0 : (greater1_ctx + (greater1_ctx > 0 && greater1_ctx < 3));
+        greater1_ctx = g1 ? 0 : (greater1_ctx + ((uint32_t)(greater1_ctx - 1) < 2u));
       }
       int fg1_idx = gt1_mask ? __builtin_ctz(gt1_mask) : -1;
       int first_nz_cg = sig_idx[nb_sig - 1], last_nz_cg = sig_idx[0];
@@ -1878,19 +1926,22 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
                          (gs.cu_pred_mode == MODE_INTRA && j->implicit_rdpcm_enabled && tskip &&
                           (pred_intra == 10 || pred_intra == 26))) &&
                         (last_nz_cg - first_nz_cg >= 4);
+      const int do_sdh = (j->sign_data_hiding_flag && sign_hidden);
       if (fg1_idx != -1)
         gt2 = RC_CABAC(COEFF_ABS_LEVEL_GREATER2_FLAG_OFFSET + ctx_set + (c_idx ? 4 : 0));
 
-      int nb_sign = (!j->sign_data_hiding_flag || !sign_hidden) ? nb_sig : (nb_sig - 1);
+      int nb_sign = do_sdh ? (nb_sig - 1) : nb_sig;
       uint16_t sflag = (nb_sign > 0)
         ? (uint16_t)(get_cabac_bypass_bits_reg(&rc_low, rc_range, nb_sign) << (16 - nb_sign))
         : 0u;
 
       int sum_abs = 0;
+      const uint32_t row_base = ((uint32_t)(y_cg << 2) << log2_tr_sz) | (uint32_t)(x_cg << 2);
       for (int m = 0; m < nb_sig; m++) {
         int n = sig_idx[m];
-        int xc = (x_cg << 2) + sx_off[n];
-        int yc = (y_cg << 2) + sy_off[n];
+        int sxn = sx_off[n];
+        int syn = sy_off[n];
+        int yc = (y_cg << 2) + syn;
         int32_t lvl;
         if (m < 8) {
           int g1 = (int)((gt1_mask >> m) & 1u), is_fg1 = (m == fg1_idx);
@@ -1903,45 +1954,45 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
           lvl = ent_read_coeff_rem_reg(&rc_low, rc_range, 1, &rice, &rice_init, sb_type,
                                        j->persistent_rice_adaptation_enabled);
         }
-        if (j->sign_data_hiding_flag && sign_hidden) {
-          sum_abs += (int)lvl;
-          if (m == nb_sig - 1 && (sum_abs & 1)) lvl = -lvl;
-        }
-        if (sflag >> 15) lvl = -lvl;
+        int neg = (int)(sflag >> 15);
         sflag <<= 1;
+        if (do_sdh) {
+          sum_abs += (int)lvl;
+          if (m == nb_sig - 1 && (sum_abs & 1)) neg ^= 1;
+        }
+        if (neg) lvl = -lvl;
 
-        if (!gs.cu_tq_bypass) {
-          if (use_fast_dq) {
-            if ((uint32_t)(lvl + 2) <= 4u) {
-              lvl = dq_lut[lvl + 2];
-            } else if (fast_s32 && (uint32_t)(lvl + 4095) <= 8190u) {
-              lvl = ent_clip_i16((lvl * scale16 + add) >> shift);
-            } else {
-              lvl = ent_clip_i16((int32_t)(((int64_t)lvl * (int64_t)scale16 + add) >> shift));
-            }
+        if (use_fast_dq) {
+          if ((uint32_t)(lvl + 2) <= 4u) {
+            lvl = dq_lut[lvl + 2];
+          } else if (fast_s32 && (uint32_t)(lvl + 4095) <= 8190u) {
+            lvl = ent_clip_i16((lvl * scale16 + add) >> shift);
           } else {
-            int sm;
-            if (yc || xc || log2_tr_sz < 4) {
-              int pos;
-              switch (log2_tr_sz) {
-                case 3:  pos = (yc << 3) + xc; break;
-                case 4:  pos = ((yc >> 1) << 3) + (xc >> 1); break;
-                case 5:  pos = ((yc >> 2) << 3) + (xc >> 2); break;
-                default: pos = (yc << 2) + xc; break;
-              }
-              sm = scale_mat[pos];
-            } else {
-              sm = dc_scale;
+            lvl = ent_clip_i16((int32_t)(((int64_t)lvl * (int64_t)scale16 + add) >> shift));
+          }
+        } else if (!gs.cu_tq_bypass) {
+          int xc = (x_cg << 2) + sxn;
+          int sm;
+          if (yc || xc || log2_tr_sz < 4) {
+            int pos;
+            switch (log2_tr_sz) {
+              case 3:  pos = (yc << 3) + xc; break;
+              case 4:  pos = ((yc >> 1) << 3) + (xc >> 1); break;
+              case 5:  pos = ((yc >> 2) << 3) + (xc >> 2); break;
+              default: pos = (yc << 2) + xc; break;
             }
-            if ((uint32_t)(lvl + 4095) <= 8190u && scale <= 1023) {
-              lvl = ent_clip_i16((lvl * scale * sm + add) >> shift);
-            } else {
-              lvl = ent_clip_i16((int32_t)(((int64_t)lvl * (int64_t)scale * (int64_t)sm + add) >> shift));
-            }
+            sm = scale_mat[pos];
+          } else {
+            sm = dc_scale;
+          }
+          if ((uint32_t)(lvl + 4095) <= 8190u && scale <= 1023) {
+            lvl = ent_clip_i16((lvl * scale * sm + add) >> shift);
+          } else {
+            lvl = ent_clip_i16((int32_t)(((int64_t)lvl * (int64_t)scale * (int64_t)sm + add) >> shift));
           }
         }
         if (yc > max_yc) max_yc = yc;
-        ls_sp_buf[n_sp++] = ((uint32_t)((yc << log2_tr_sz) | xc) << 16) |
+        ls_sp_buf[n_sp++] = ((row_base + ((uint32_t)syn << log2_tr_sz) + (uint32_t)sxn) << 16) |
                             (uint16_t)(int16_t)lvl;
       }
     }
@@ -1949,7 +2000,6 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
 
   ent_low   = rc_low;
   ent_range = rc_range;
-#undef RC_CABAC
 
   hevc_rec_tu_t tu;
   int sh_c = c_idx ? 1 : 0;
@@ -2038,27 +2088,34 @@ static int hls_transform_unit(int x0, int y0, int xBase, int yBase,
   if (cbf_luma || cbf_cb[0] || cbf_cr[0]) {
     int scan_idx = SCAN_DIAG, scan_idx_c = SCAN_DIAG;
     int cbf_chroma = cbf_cb[0] || cbf_cr[0];
-    if (j->cu_qp_delta_enabled_flag && !gs.tu_is_qp_delta_coded) {
-      int qd = ent_cu_qp_delta_abs();
-      if (qd < 0) return -1;
-      if (qd != 0 && get_cabac_bypass(&gs.cc) == 1) qd = -qd;
-      gs.tu_qp_delta = qd;
-      gs.tu_is_qp_delta_coded = 1;
-      if (qd < -(26 + (int)gs.qp_bd_offset / 2) || qd > (25 + (int)gs.qp_bd_offset / 2))
-        return -1;
-      set_qPy(cb_xBase, cb_yBase);
-    }
-    if (j->cu_chroma_qp_offset_enabled_flag && cbf_chroma && !gs.cu_tq_bypass && !gs.tu_is_cqp_coded) {
-      if (GET_CABAC(CU_CHROMA_QP_OFFSET_FLAG_OFFSET)) {
-        int idx = j->chroma_qp_offset_list_len_minus1 > 0
-                  ? ent_cu_chroma_qp_offset_idx(j->chroma_qp_offset_list_len_minus1) : 0;
-        gs.tu_qp_offset_cb = j->cb_qp_offset_list[idx];
-        gs.tu_qp_offset_cr = j->cr_qp_offset_list[idx];
-      } else {
-        gs.tu_qp_offset_cb = 0;
-        gs.tu_qp_offset_cr = 0;
+    if ((j->cu_qp_delta_enabled_flag && !gs.tu_is_qp_delta_coded) ||
+        (j->cu_chroma_qp_offset_enabled_flag && cbf_chroma && !gs.cu_tq_bypass && !gs.tu_is_cqp_coded)) {
+      RC_LOAD();
+      if (j->cu_qp_delta_enabled_flag && !gs.tu_is_qp_delta_coded) {
+        int qd = ent_cu_qp_delta_abs_r(&rc_low, &rc_range);
+        if (qd < 0) { RC_FLUSH(); return -1; }
+        if (qd != 0 && get_cabac_bypass_reg(&rc_low, rc_range) == 1) qd = -qd;
+        gs.tu_qp_delta = qd;
+        gs.tu_is_qp_delta_coded = 1;
+        if (qd < -(26 + (int)gs.qp_bd_offset / 2) || qd > (25 + (int)gs.qp_bd_offset / 2)) {
+          RC_FLUSH();
+          return -1;
+        }
+        set_qPy(cb_xBase, cb_yBase);
       }
-      gs.tu_is_cqp_coded = 1;
+      if (j->cu_chroma_qp_offset_enabled_flag && cbf_chroma && !gs.cu_tq_bypass && !gs.tu_is_cqp_coded) {
+        if (RC_CABAC(CU_CHROMA_QP_OFFSET_FLAG_OFFSET)) {
+          int idx = j->chroma_qp_offset_list_len_minus1 > 0
+                    ? ent_cu_chroma_qp_offset_idx_r(&rc_low, &rc_range, j->chroma_qp_offset_list_len_minus1) : 0;
+          gs.tu_qp_offset_cb = j->cb_qp_offset_list[idx];
+          gs.tu_qp_offset_cr = j->cr_qp_offset_list[idx];
+        } else {
+          gs.tu_qp_offset_cb = 0;
+          gs.tu_qp_offset_cr = 0;
+        }
+        gs.tu_is_cqp_coded = 1;
+      }
+      RC_FLUSH();
     }
     if (gs.cu_pred_mode == MODE_INTRA && log2_tr_sz < 4) {
       if (gs.tu_intra_mode >= 6 && gs.tu_intra_mode <= 14) scan_idx = SCAN_VERT;
@@ -2132,24 +2189,27 @@ static int hls_transform_tree(int x0, int y0, int xBase, int yBase,
   const hevc_ent_job_t *j = gs.j;
   int cbf_cb[2] = { base_cb[0], base_cb[1] };
   int cbf_cr[2] = { base_cr[0], base_cr[1] };
-  if (gs.cu_intra_split) {
-    if (tr_depth == 1) {
-      gs.tu_intra_mode   = gs.intra_pred_mode[blk_idx];
-      gs.tu_intra_mode_c = gs.intra_pred_mode_c;
+  if (gs.cu_pred_mode == MODE_INTRA) {
+    if (gs.cu_intra_split) {
+      if (tr_depth == 1) {
+        gs.tu_intra_mode    = gs.intra_pred_mode[blk_idx];
+        gs.tu_intra_mode_c  = gs.intra_pred_mode_c;
+        gs.tu_chroma_mode_c = gs.chroma_mode_c;
+      }
+    } else {
+      gs.tu_intra_mode    = gs.intra_pred_mode[0];
+      gs.tu_intra_mode_c  = gs.intra_pred_mode_c;
       gs.tu_chroma_mode_c = gs.chroma_mode_c;
     }
-  } else {
-    gs.tu_intra_mode    = gs.intra_pred_mode[0];
-    gs.tu_intra_mode_c  = gs.intra_pred_mode_c;
-    gs.tu_chroma_mode_c = gs.chroma_mode_c;
   }
 
+  RC_LOAD();
   uint8_t split_tr;
   if (log2_tr_sz <= (int)j->log2_max_trafo_size &&
       log2_tr_sz > gs.log2_min_tb &&
       tr_depth < gs.cu_max_tr_depth &&
       !(gs.cu_intra_split && tr_depth == 0)) {
-    split_tr = (uint8_t)GET_CABAC(SPLIT_TRANSFORM_FLAG_OFFSET + 5 - log2_tr_sz);
+    split_tr = (uint8_t)RC_CABAC(SPLIT_TRANSFORM_FLAG_OFFSET + 5 - log2_tr_sz);
   } else {
     int inter_split = (j->max_tr_depth_inter == 0 && gs.cu_pred_mode == MODE_INTER &&
                        gs.cu_part_mode != PART_2Nx2N && tr_depth == 0);
@@ -2158,11 +2218,12 @@ static int hls_transform_tree(int x0, int y0, int xBase, int yBase,
   }
 
   if (j->chroma_format_idc && log2_tr_sz > 2) {
-    if (tr_depth == 0 || cbf_cb[0]) cbf_cb[0] = GET_CABAC(CBF_CB_CR_OFFSET + tr_depth);
-    if (tr_depth == 0 || cbf_cr[0]) cbf_cr[0] = GET_CABAC(CBF_CB_CR_OFFSET + tr_depth);
+    if (tr_depth == 0 || cbf_cb[0]) cbf_cb[0] = RC_CABAC(CBF_CB_CR_OFFSET + tr_depth);
+    if (tr_depth == 0 || cbf_cr[0]) cbf_cr[0] = RC_CABAC(CBF_CB_CR_OFFSET + tr_depth);
   }
 
   if (split_tr) {
+    RC_FLUSH();
     int tr_half = 1 << (log2_tr_sz - 1);
     int r;
     r = hls_transform_tree(x0, y0, x0, y0, cb_xBase, cb_yBase, log2_cb_size, log2_tr_sz - 1, tr_depth + 1, 0, cbf_cb, cbf_cr);
@@ -2177,14 +2238,15 @@ static int hls_transform_tree(int x0, int y0, int xBase, int yBase,
 
   int cbf_luma = 1;
   if (gs.cu_pred_mode == MODE_INTRA || tr_depth != 0 || cbf_cb[0] || cbf_cr[0])
-    cbf_luma = GET_CABAC(CBF_LUMA_OFFSET + !tr_depth);
+    cbf_luma = RC_CABAC(CBF_LUMA_OFFSET + !tr_depth);
+  RC_FLUSH();
 
   int tr_sz = 1 << log2_tr_sz;
   int len_tb = tr_sz >> gs.log2_min_tb;
   int x_tb = (x0 - gs.x_ctb) >> gs.log2_min_tb;
   int y_tb = (y0 - gs.y_ctb) >> gs.log2_min_tb;
   for (int yy = 0; yy < len_tb; yy++)
-    memset(&ls_ctb_cbf[y_tb + yy][x_tb], cbf_luma, (size_t)len_tb);
+    fill_u8_span(&ls_ctb_cbf[y_tb + yy][x_tb], (uint8_t)cbf_luma, len_tb);
 
   if (!j->disable_deblocking_filter_flag)
     deblocking_boundary_strengths(x0, y0, log2_tr_sz);
@@ -2247,7 +2309,7 @@ static void intra_prediction_unit_default_value(int x0, int y0, int log2_cb_size
   int x_pu = (x0 - gs.x_ctb) >> gs.log2_min_pu;
   int y_pu = (y0 - gs.y_ctb) >> gs.log2_min_pu;
   for (int yy = 0; yy < n_pu; yy++) {
-    memset(&ls_ctb_ipm[y_pu + yy][x_pu], INTRA_DC, (size_t)n_pu);
+    fill_u8_span(&ls_ctb_ipm[y_pu + yy][x_pu], INTRA_DC, n_pu);
     if (gs.cu_pred_mode == MODE_INTRA) {
       for (int xx = 0; xx < n_pu; xx++)
         ls_ctb_mvf[y_pu + yy][x_pu + xx].pred_flag = HEVC_ENT_PF_INTRA;
@@ -2296,7 +2358,7 @@ static int luma_intra_pred_mode(int x0, int y0, int pu_sz, int prev_flag)
   int lx = x_pu - (gs.x_ctb >> gs.log2_min_pu);
   int ly = y_pu - (gs.y_ctb >> gs.log2_min_pu);
   for (int yy = 0; yy < n_pu; yy++) {
-    memset(&ls_ctb_ipm[ly + yy][lx], mode, (size_t)n_pu);
+    fill_u8_span(&ls_ctb_ipm[ly + yy][lx], (uint8_t)mode, n_pu);
     for (int xx = 0; xx < n_pu; xx++)
       ls_ctb_mvf[ly + yy][lx + xx].pred_flag = HEVC_ENT_PF_INTRA;
   }
@@ -2312,35 +2374,42 @@ static void hls_prediction_unit(int x0, int y0, int nPbW, int nPbH, int log2_cb_
   int skip = skip_at_cb(x_cb, y_cb);
   int merge_idx = 0;
 
-  if (!skip) gs.merge_flag = (uint8_t)GET_CABAC(MERGE_FLAG_OFFSET);
+  RC_LOAD();
+  if (!skip) gs.merge_flag = (uint8_t)RC_CABAC(MERGE_FLAG_OFFSET);
   if (skip || gs.merge_flag) {
-    merge_idx = (j->max_num_merge_cand > 1) ? ent_merge_idx_decode() : 0;
+    merge_idx = (j->max_num_merge_cand > 1) ? ent_merge_idx_decode_r(&rc_low, &rc_range) : 0;
+    RC_FLUSH();
     luma_mv_merge_mode(x0, y0, nPbW, nPbH, log2_cb_size, partIdx, merge_idx, &cur_mv);
   } else {
     set_neighbour_available(x0, y0, nPbW, nPbH);
-    int pred_idc = (j->slice_type == HEVC_ENT_SLICE_B) ? ent_inter_pred_idc_decode(nPbW, nPbH) : PRED_L0;
+    int pred_idc = (j->slice_type == HEVC_ENT_SLICE_B) ? ent_inter_pred_idc_decode_r(&rc_low, &rc_range, nPbW, nPbH) : PRED_L0;
     if (pred_idc != PRED_L1) {
-      if (j->rpl[0].nb_refs) cur_mv.ref_idx0 = (int8_t)ent_ref_idx_lx_decode(j->rpl[0].nb_refs);
+      if (j->rpl[0].nb_refs) cur_mv.ref_idx0 = (int8_t)ent_ref_idx_lx_decode_r(&rc_low, &rc_range, j->rpl[0].nb_refs);
       cur_mv.pred_flag = HEVC_ENT_PF_L0;
+      RC_FLUSH();
       ent_mvd_coding();
-      int mvp_flag = GET_CABAC(MVP_LX_FLAG_OFFSET);
+      RC_SYNC();
+      int mvp_flag = RC_CABAC(MVP_LX_FLAG_OFFSET);
       luma_mv_mvp_mode_lx(x0, y0, nPbW, nPbH, &cur_mv, mvp_flag, 0);
       cur_mv.mv[0].x += gs.mvd_x;
       cur_mv.mv[0].y += gs.mvd_y;
     }
     if (pred_idc != PRED_L0) {
-      if (j->rpl[1].nb_refs) cur_mv.ref_idx1 = (int8_t)ent_ref_idx_lx_decode(j->rpl[1].nb_refs);
+      if (j->rpl[1].nb_refs) cur_mv.ref_idx1 = (int8_t)ent_ref_idx_lx_decode_r(&rc_low, &rc_range, j->rpl[1].nb_refs);
       if (j->mvd_l1_zero_flag && pred_idc == PRED_BI) {
         gs.mvd_x = 0; gs.mvd_y = 0;
       } else {
+        RC_FLUSH();
         ent_mvd_coding();
+        RC_SYNC();
       }
       cur_mv.pred_flag += HEVC_ENT_PF_L1;
-      int mvp_flag = GET_CABAC(MVP_LX_FLAG_OFFSET);
+      int mvp_flag = RC_CABAC(MVP_LX_FLAG_OFFSET);
       luma_mv_mvp_mode_lx(x0, y0, nPbW, nPbH, &cur_mv, mvp_flag, 1);
       cur_mv.mv[1].x += gs.mvd_x;
       cur_mv.mv[1].y += gs.mvd_y;
     }
+    RC_FLUSH();
   }
 
   int lx = (x0 - gs.x_ctb) >> gs.log2_min_pu;
@@ -2388,8 +2457,9 @@ static int hls_coding_unit(int x0, int y0, int log2_cb_size)
   gs.cu_intra_split = 0;
   for (int x = 0; x < 4; x++) gs.intra_pred_mode[x] = 1;
 
+  RC_LOAD();
   if (j->transquant_bypass_enable_flag) {
-    gs.cu_tq_bypass = GET_CABAC(CU_TRANSQUANT_BYPASS_FLAG_OFFSET);
+    gs.cu_tq_bypass = RC_CABAC(CU_TRANSQUANT_BYPASS_FLAG_OFFSET);
     if (gs.cu_tq_bypass) set_deblocking_bypass(x0, y0, log2_cb_size);
   } else {
     gs.cu_tq_bypass = 0;
@@ -2399,13 +2469,14 @@ static int hls_coding_unit(int x0, int y0, int log2_cb_size)
   if (j->slice_type != HEVC_ENT_SLICE_I) {
     int x0b = (int)ent_zero_extend((uint32_t)x0, (uint32_t)gs.log2_ctb);
     int y0b = (int)ent_zero_extend((uint32_t)y0, (uint32_t)gs.log2_ctb);
-    skip_flag = (uint8_t)ent_skip_flag_decode(x0b, y0b, x_cb, y_cb);
+    skip_flag = (uint8_t)ent_skip_flag_decode_r(&rc_low, &rc_range, x0b, y0b, x_cb, y_cb);
     gs.cu_pred_mode = skip_flag ? MODE_SKIP : MODE_INTER;
   }
   for (int yy = 0; yy < len; yy++)
-    memset(&ls_ctb_skip[ly_cb + yy][lx_cb], skip_flag, (size_t)len);
+    fill_u8_span(&ls_ctb_skip[ly_cb + yy][lx_cb], skip_flag, len);
 
   if (skip_flag) {
+    RC_FLUSH();
     hls_prediction_unit(x0, y0, cb_sz, cb_sz, log2_cb_size, 0);
     intra_prediction_unit_default_value(x0, y0, log2_cb_size);
     if (!j->disable_deblocking_filter_flag)
@@ -2413,37 +2484,40 @@ static int hls_coding_unit(int x0, int y0, int log2_cb_size)
   } else {
     int pcm_flag = 0;
     if (j->slice_type != HEVC_ENT_SLICE_I)
-      gs.cu_pred_mode = GET_CABAC(PRED_MODE_FLAG_OFFSET);
+      gs.cu_pred_mode = RC_CABAC(PRED_MODE_FLAG_OFFSET);
     if (gs.cu_pred_mode != MODE_INTRA || log2_cb_size == gs.log2_min_cb) {
-      gs.cu_part_mode   = ent_part_mode_decode(log2_cb_size);
+      gs.cu_part_mode   = ent_part_mode_decode_r(&rc_low, &rc_range, log2_cb_size);
       gs.cu_intra_split = (gs.cu_part_mode == PART_NxN && gs.cu_pred_mode == MODE_INTRA);
     }
     if (gs.cu_pred_mode == MODE_INTRA) {
       if (gs.cu_part_mode == PART_2Nx2N && j->pcm_enabled &&
           log2_cb_size >= j->log2_min_pcm_cb_size && log2_cb_size <= j->log2_max_pcm_cb_size) {
+        RC_FLUSH();
         pcm_flag = get_cabac_terminate(&gs.cc);
+        RC_SYNC();
       }
       if (pcm_flag) {
         intra_prediction_unit_default_value(x0, y0, log2_cb_size);
         if (hls_pcm_sample(x0, y0, log2_cb_size) < 0) return -1;
         if (j->pcm_loop_filter_disabled) set_deblocking_bypass(x0, y0, log2_cb_size);
+        RC_SYNC();
       } else {
         static const uint8_t ic_tbl[4] = { 0, 26, 10, 1 };
         uint8_t prev[4];
         int spl = (gs.cu_part_mode == PART_NxN), pb_sz = cb_sz >> spl, side = spl + 1;
         for (int i = 0; i < side; i++)
           for (int k = 0; k < side; k++)
-            prev[2 * i + k] = (uint8_t)GET_CABAC(PREV_INTRA_LUMA_PRED_FLAG_OFFSET);
+            prev[2 * i + k] = (uint8_t)RC_CABAC(PREV_INTRA_LUMA_PRED_FLAG_OFFSET);
         for (int i = 0; i < side; i++) {
           for (int k = 0; k < side; k++) {
-            if (prev[2 * i + k]) gs.mpm_idx = ent_mpm_idx_decode();
-            else                 gs.rem_intra_luma_pred_mode = ent_rem_intra_luma_pred_mode_decode();
+            if (prev[2 * i + k]) gs.mpm_idx = ent_mpm_idx_decode_r(&rc_low, &rc_range);
+            else                 gs.rem_intra_luma_pred_mode = ent_rem_intra_luma_pred_mode_decode_r(&rc_low, &rc_range);
             gs.intra_pred_mode[2 * i + k] = (uint8_t)luma_intra_pred_mode(
                 x0 + pb_sz * k, y0 + pb_sz * i, pb_sz, prev[2 * i + k]);
           }
         }
         if (j->chroma_format_idc) {
-          int cm = ent_intra_chroma_pred_mode_decode();
+          int cm = ent_intra_chroma_pred_mode_decode_r(&rc_low, &rc_range);
           gs.chroma_mode_c = (uint8_t)cm;
           gs.intra_pred_mode_c = (cm != 4)
             ? (uint8_t)((gs.intra_pred_mode[0] == ic_tbl[cm]) ? 34 : ic_tbl[cm])
@@ -2452,6 +2526,7 @@ static int hls_coding_unit(int x0, int y0, int log2_cb_size)
       }
     } else {
       intra_prediction_unit_default_value(x0, y0, log2_cb_size);
+      RC_FLUSH();
       switch (gs.cu_part_mode) {
         case PART_2Nx2N: hls_prediction_unit(x0, y0, cb_sz, cb_sz, log2_cb_size, 0); break;
         case PART_2NxN:  hls_prediction_unit(x0, y0, cb_sz, cb_sz/2, log2_cb_size, 0);
@@ -2471,11 +2546,13 @@ static int hls_coding_unit(int x0, int y0, int log2_cb_size)
                          hls_prediction_unit(x0, y0 + cb_sz/2, cb_sz/2, cb_sz/2, log2_cb_size, 2);
                          hls_prediction_unit(x0 + cb_sz/2, y0 + cb_sz/2, cb_sz/2, cb_sz/2, log2_cb_size, 3); break;
       }
+      RC_SYNC();
     }
     if (!pcm_flag) {
       int rqt_root = 1;
       if (gs.cu_pred_mode != MODE_INTRA && !(gs.cu_part_mode == PART_2Nx2N && gs.merge_flag))
-        rqt_root = GET_CABAC(NO_RESIDUAL_DATA_FLAG_OFFSET);
+        rqt_root = RC_CABAC(NO_RESIDUAL_DATA_FLAG_OFFSET);
+      RC_FLUSH();
       if (rqt_root) {
         static const int zcbf[2] = { 0, 0 };
         gs.cu_max_tr_depth = (gs.cu_pred_mode == MODE_INTRA)
@@ -2493,9 +2570,9 @@ static int hls_coding_unit(int x0, int y0, int log2_cb_size)
     set_qPy(x0, y0);
 
   for (int yy = 0; yy < len; yy++) {
-    memset(&ls_ctb_qp[ly_cb + yy][lx_cb], gs.qp_y, (size_t)len);
-    memset(&ls_row_qp[ly_cb + yy][x_cb],  gs.qp_y, (size_t)len);
-    memset(&ls_ctb_ctd[ly_cb + yy][lx_cb], gs.ct_depth, (size_t)len);
+    fill_u8_span((uint8_t *)&ls_ctb_qp[ly_cb + yy][lx_cb], (uint8_t)gs.qp_y, len);
+    fill_u8_span((uint8_t *)&ls_row_qp[ly_cb + yy][x_cb],  (uint8_t)gs.qp_y, len);
+    fill_u8_span(&ls_ctb_ctd[ly_cb + yy][lx_cb], (uint8_t)gs.ct_depth, len);
   }
   if (((x0 + cb_sz) & qp_block_mask) == 0 && ((y0 + cb_sz) & qp_block_mask) == 0)
     gs.qp_y_pred = gs.qp_y;
@@ -2560,10 +2637,11 @@ static void hls_sao_param(int rx, int ry)
   sao->slice_addr = 0;
   sao->tile_id    = 0;
 
+  RC_LOAD();
   int merge_l = 0, merge_u = 0;
   if (j->slice_sao_flag[0] || j->slice_sao_flag[1]) {
-    if (rx > 0 && gs.ctb_left_flag) merge_l = ent_sao_merge_flag_decode();
-    if (ry > 0 && !merge_l && gs.ctb_up_flag) merge_u = ent_sao_merge_flag_decode();
+    if (rx > 0 && gs.ctb_left_flag) merge_l = ent_sao_merge_flag_decode_r(&rc_low, &rc_range);
+    if (ry > 0 && !merge_l && gs.ctb_up_flag) merge_u = ent_sao_merge_flag_decode_r(&rc_low, &rc_range);
   }
   for (int c = 0; c < (j->chroma_format_idc ? 3 : 1); c++) {
     const hevc_spu_sao_ctb_t *src = merge_l ? &ls_row_sao[rx - 1]
@@ -2577,7 +2655,7 @@ static void hls_sao_param(int rx, int ry)
       sao->type_idx[2] = sao->type_idx[1];
       sao->eo_class[2] = sao->eo_class[1];
     } else {
-      sao->type_idx[c] = src ? src->type_idx[c] : (uint8_t)ent_sao_type_idx_decode();
+      sao->type_idx[c] = src ? src->type_idx[c] : (uint8_t)ent_sao_type_idx_decode_r(&rc_low, &rc_range);
     }
     if (sao->type_idx[c] == HEVC_SAO_NOT_APPLIED) continue;
 
@@ -2590,13 +2668,13 @@ static void hls_sao_param(int rx, int ry)
 
     int16_t abs_v[4];
     int8_t  sgn_v[4] = {0,0,0,0};
-    for (int i = 0; i < 4; i++) abs_v[i] = (int16_t)ent_sao_offset_abs_decode(gs.bit_depth);
+    for (int i = 0; i < 4; i++) abs_v[i] = (int16_t)ent_sao_offset_abs_decode_r(&rc_low, &rc_range, gs.bit_depth);
     if (sao->type_idx[c] == HEVC_SAO_BAND) {
       for (int i = 0; i < 4; i++)
-        sgn_v[i] = abs_v[i] ? (int8_t)get_cabac_bypass(&gs.cc) : 0;
-      sao->band_position[c] = (uint8_t)ent_sao_band_pos_decode();
+        sgn_v[i] = abs_v[i] ? (int8_t)RC_BYPASS_R(&rc_low, &rc_range) : 0;
+      sao->band_position[c] = (uint8_t)ent_sao_band_pos_decode_r(&rc_low, &rc_range);
     } else if (c != 2) {
-      sao->eo_class[c] = (uint8_t)ent_sao_eo_class_decode();
+      sao->eo_class[c] = (uint8_t)ent_sao_eo_class_decode_r(&rc_low, &rc_range);
     }
     sao->offset_val[c][0] = 0;
     for (int i = 0; i < 4; i++) {
@@ -2609,6 +2687,7 @@ static void hls_sao_param(int rx, int ry)
       sao->offset_val[c][i + 1] = (int16_t)(ov * (1 << scale));
     }
   }
+  RC_FLUSH();
 }
 
 /* ---------- CTB Row & WPP Main Driver ---------- */
@@ -2738,6 +2817,7 @@ static int hevc_spu_ent_run_inner(const hevc_ent_job_t *j)
       gs.ctb_addr_ts = gs.ctb_addr_rs; /* single-slice, !tiles */
 
       if (multi_ent && ry > 0) {
+        const uint32_t tw0 = ent_prof_ticks();
         uint32_t need = (uint32_t)((rx + 2 <= gs.ctb_w) ? (rx + 2) : gs.ctb_w);
         uint64_t prev_sync_ea = j->wpp_sync_ea + (uint64_t)(ry - 1) * sizeof(hevc_ent_wpp_sync_t);
         uint32_t spin_cnt = 0;
@@ -2751,6 +2831,7 @@ static int hevc_spu_ent_run_inner(const hevc_ent_job_t *j)
             return -16;
           for (volatile int spin = 0; spin < 32; spin++) {}
         }
+        ent_tk_wpp += tw0 - ent_prof_ticks();
         /* Pull CABAC saved WPP state at row start */
         if (rx == 0) {
           if (gs.ctb_w == 1) {
@@ -2991,6 +3072,7 @@ int hevc_spu_ent_run(const hevc_ent_job_t *j)
   ent_tk_resid = 0u;
   ent_tk_bs    = 0u;
   ent_tk_dma   = 0u;
+  ent_tk_wpp   = 0u;
   const uint32_t t0 = ent_prof_ticks();
   int r = hevc_spu_ent_run_inner(j);
   const uint32_t t1 = ent_prof_ticks();
@@ -3000,7 +3082,7 @@ int hevc_spu_ent_run(const hevc_ent_job_t *j)
     ep[1] = ent_tk_resid;
     ep[2] = ent_tk_bs;
     ep[3] = ent_tk_dma;
-    ep[4] = 0u;
+    ep[4] = ent_tk_wpp;
     ep[5] = 0u;
     ep[6] = 0u;
     ep[7] = 0u;

@@ -36,7 +36,7 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r32 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r33 (" __DATE__ " " __TIME__ ")"
 
 /* Registration hooks inside ext/ffmpeg/libavcodec/hevc/hevcdec.c */
 extern void ff_ps3_hevc_attach(AVCodecContext *avctx,
@@ -822,16 +822,18 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
   uint32_t ep_resid = (uint32_t)((hd->win_ent_prof[1] / hd->win_frames) / tb_per_x10);
   uint32_t ep_bs    = (uint32_t)((hd->win_ent_prof[2] / hd->win_frames) / tb_per_x10);
   uint32_t ep_dma   = (uint32_t)((hd->win_ent_prof[3] / hd->win_frames) / tb_per_x10);
-  uint64_t ep_sub   = hd->win_ent_prof[1] + hd->win_ent_prof[2] + hd->win_ent_prof[3];
+  uint32_t ep_wpp   = (uint32_t)((hd->win_ent_prof[4] / hd->win_frames) / tb_per_x10);
+  uint64_t ep_sub   = hd->win_ent_prof[1] + hd->win_ent_prof[2] + hd->win_ent_prof[3] + hd->win_ent_prof[4];
   uint32_t ep_rest  = (hd->win_ent_prof[0] > ep_sub)
                       ? (uint32_t)(((hd->win_ent_prof[0] - ep_sub) / hd->win_frames) / tb_per_x10)
                       : 0u;
 
   TRACE(TRACE_INFO, "PS3_HEVC",
-        "[ENT_PROF] ent0: tot=%u.%u resid=%u.%u bs=%u.%u dma=%u.%u rest=%u.%u",
+        "[ENT_PROF] ent0: tot=%u.%u resid=%u.%u bs=%u.%u wpp=%u.%u dma=%u.%u rest=%u.%u",
         ep_tot / 10u, ep_tot % 10u,
         ep_resid / 10u, ep_resid % 10u,
         ep_bs / 10u, ep_bs % 10u,
+        ep_wpp / 10u, ep_wpp % 10u,
         ep_dma / 10u, ep_dma % 10u,
         ep_rest / 10u, ep_rest % 10u);
 
