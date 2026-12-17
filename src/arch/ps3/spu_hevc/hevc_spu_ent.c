@@ -688,20 +688,26 @@ static inline __attribute__((always_inline)) uint32_t get_cabac_bypass_bits(ent_
   return get_cabac_bypass_bits_reg(&ent_low, ent_range, n);
 }
 
-static inline __attribute__((always_inline)) int get_cabac_bypass_sign(ent_cabac_t * __restrict__ c, int val)
+static inline __attribute__((always_inline)) int
+get_cabac_bypass_sign_reg(int32_t * __restrict__ p_low, int32_t rc_range, int val)
 {
-  (void)c;
-  int32_t low = ent_low;
+  int32_t low = *p_low;
   int32_t range, mask;
   low += low;
   if (__builtin_expect(!(low & CABAC_MASK), 0))
     low = ent_cabac_refill_low(&gs.cc, low);
-  range   = ent_range << (CABAC_BITS + 1);
+  range   = rc_range << (CABAC_BITS + 1);
   low    -= range;
   mask    = low >> 31;
   low    += range & mask;
-  ent_low = low;
+  *p_low = low;
   return (val ^ mask) - mask;
+}
+
+static inline __attribute__((always_inline)) int get_cabac_bypass_sign(ent_cabac_t * __restrict__ c, int val)
+{
+  (void)c;
+  return get_cabac_bypass_sign_reg(&ent_low, ent_range, val);
 }
 
 static int get_cabac_terminate(ent_cabac_t *c)
@@ -1548,23 +1554,26 @@ static inline int ent_ref_idx_lx_decode(int nb_refs)
   return i;
 }
 
-static int ent_mvd_decode(void)
+static int ent_mvd_decode_reg(int32_t * __restrict__ p_low, int32_t rc_range)
 {
   int ret = 2, k = 1;
-  while (k < 31 && get_cabac_bypass(&gs.cc)) { ret += 1 << k; k++; }
+  while (k < 31 && get_cabac_bypass_reg(p_low, rc_range)) { ret += 1 << k; k++; }
   if (k == 31) return 0;
-  while (k--) ret += get_cabac_bypass(&gs.cc) << k;
-  return get_cabac_bypass_sign(&gs.cc, -ret);
+  if (k > 0) ret += (int)get_cabac_bypass_bits_reg(p_low, rc_range, k);
+  return get_cabac_bypass_sign_reg(p_low, rc_range, -ret);
 }
 
 static void ent_mvd_coding(void)
 {
-  int x = GET_CABAC(ABS_MVD_GREATER0_FLAG_OFFSET);
-  int y = GET_CABAC(ABS_MVD_GREATER0_FLAG_OFFSET);
-  if (x) x += GET_CABAC(ABS_MVD_GREATER1_FLAG_OFFSET + 1);
-  if (y) y += GET_CABAC(ABS_MVD_GREATER1_FLAG_OFFSET + 1);
-  gs.mvd_x = (x == 2) ? (int16_t)ent_mvd_decode() : (x == 1 ? (int16_t)get_cabac_bypass_sign(&gs.cc, -1) : 0);
-  gs.mvd_y = (y == 2) ? (int16_t)ent_mvd_decode() : (y == 1 ? (int16_t)get_cabac_bypass_sign(&gs.cc, -1) : 0);
+  int32_t ml = ent_low, mr = ent_range;
+  int x = get_cabac_reg(&ml, &mr, &gs.cabac_state[ABS_MVD_GREATER0_FLAG_OFFSET]);
+  int y = get_cabac_reg(&ml, &mr, &gs.cabac_state[ABS_MVD_GREATER0_FLAG_OFFSET]);
+  if (x) x += get_cabac_reg(&ml, &mr, &gs.cabac_state[ABS_MVD_GREATER1_FLAG_OFFSET + 1]);
+  if (y) y += get_cabac_reg(&ml, &mr, &gs.cabac_state[ABS_MVD_GREATER1_FLAG_OFFSET + 1]);
+  gs.mvd_x = (x == 2) ? (int16_t)ent_mvd_decode_reg(&ml, mr) : (x == 1 ? (int16_t)get_cabac_bypass_sign_reg(&ml, mr, -1) : 0);
+  gs.mvd_y = (y == 2) ? (int16_t)ent_mvd_decode_reg(&ml, mr) : (y == 1 ? (int16_t)get_cabac_bypass_sign_reg(&ml, mr, -1) : 0);
+  ent_low   = ml;
+  ent_range = mr;
 }
 
 /* ---------- Emit Intra Prediction Op & Residual Coding ---------- */
@@ -1757,7 +1766,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
     int cg_bit = (x_cg << 3) | y_cg;
     int offset = i << 4;
     int implicit_nz = 0, prev_sig = 0, sig_cg;
-    uint8_t sig_idx[16];
+    uint8_t sig_idx[17];
     int nb_sig = 0;
 
     if (i < num_last_sub && i > 0) {
@@ -1854,19 +1863,16 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       }
       if (i != num_last_sub && greater1_ctx == 0) ctx_set++;
       greater1_ctx = 1;
-      int fg1_idx = -1, gt2 = 0;
+      int gt2 = 0;
       uint32_t gt1_mask = 0;
       int g1_lim = (nb_sig > 8) ? 8 : nb_sig;
       for (int m = 0; m < g1_lim; m++) {
         int inc = (ctx_set << 2) + greater1_ctx + (c_idx ? 16 : 0);
-        if (RC_CABAC(COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + inc)) {
-          gt1_mask |= (1u << m);
-          greater1_ctx = 0;
-          if (fg1_idx == -1) fg1_idx = m;
-        } else if (greater1_ctx > 0 && greater1_ctx < 3) {
-          greater1_ctx++;
-        }
+        int g1 = RC_CABAC(COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + inc);
+        gt1_mask |= ((uint32_t)g1 << m);
+        greater1_ctx = g1 ? 0 : (greater1_ctx + (greater1_ctx > 0 && greater1_ctx < 3));
       }
+      int fg1_idx = gt1_mask ? __builtin_ctz(gt1_mask) : -1;
       int first_nz_cg = sig_idx[nb_sig - 1], last_nz_cg = sig_idx[0];
       int sign_hidden = !(gs.cu_tq_bypass || erdpcm ||
                          (gs.cu_pred_mode == MODE_INTRA && j->implicit_rdpcm_enabled && tskip &&

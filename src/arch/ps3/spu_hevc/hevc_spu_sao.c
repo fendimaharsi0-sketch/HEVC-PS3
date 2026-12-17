@@ -237,13 +237,7 @@ static void sao_edge_filter_tile(int w, int h, int pshift, int bit_depth,
     { {  1, -1 }, { -1,  1 } }, /* 45 deg     */
   };
 
-  /* Copy unfiltered baseline first so boundary-restored pixels remain intact */
-  for (int y = 0; y < h; y++) {
-    const uint8_t *srow = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
-    uint8_t *drow       = hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16;
-    memcpy(drow, srow, (size_t)w << pshift);
-  }
-
+  /* Only copy the 1-pixel border strips that EO filtering does not overwrite */
   int x_start = 0, x_end = w;
   int y_start = 0, y_end = h;
   if (eo == 0 || eo >= 2) {
@@ -254,8 +248,36 @@ static void sao_edge_filter_tile(int w, int h, int pshift, int bit_depth,
     if (edges[1]) y_start = 1;
     if (edges[3]) y_end   = h - 1;
   }
-  if (x_start >= x_end || y_start >= y_end)
+  if (x_start >= x_end || y_start >= y_end) {
+    for (int y = 0; y < h; y++) {
+      const uint8_t *srow = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
+      uint8_t *drow       = hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16;
+      memcpy(drow, srow, (size_t)w << pshift);
+    }
     return;
+  }
+  if (y_start > 0)
+    memcpy(hevc_spu_sao_dst + SAO_LS_STRIDE + 16,
+           hevc_spu_sao_src + SAO_LS_STRIDE + 16, (size_t)w << pshift);
+  if (y_end < h)
+    memcpy(hevc_spu_sao_dst + h * SAO_LS_STRIDE + 16,
+           hevc_spu_sao_src + h * SAO_LS_STRIDE + 16, (size_t)w << pshift);
+  if (x_start > 0) {
+    for (int y = y_start; y < y_end; y++) {
+      const uint8_t *sr = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
+      uint8_t *dr       = hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16;
+      if (pshift) ((uint16_t *)dr)[0] = ((const uint16_t *)sr)[0];
+      else        dr[0] = sr[0];
+    }
+  }
+  if (x_end < w) {
+    for (int y = y_start; y < y_end; y++) {
+      const uint8_t *sr = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
+      uint8_t *dr       = hevc_spu_sao_dst + (y + 1) * SAO_LS_STRIDE + 16;
+      if (pshift) ((uint16_t *)dr)[w - 1] = ((const uint16_t *)sr)[w - 1];
+      else        dr[w - 1] = sr[w - 1];
+    }
+  }
 
   const int dx_a = pos[eo][0][0];
   const int dy_a = pos[eo][0][1];
@@ -430,13 +452,35 @@ static void sao_edge_filter_tile(int w, int h, int pshift, int bit_depth,
  * right column from `data_ea`.
  */
 static void load_sao_tile(const hevc_spu_job_t *j, int c_idx, int rx, int ry,
-                          int x_p, int y_p, int w, int h, int width_p)
+                          int x_p, int y_p, int w, int h, int width_p, int need_borders)
 {
   const int pshift = (int)j->pixel_shift;
+  const uint64_t plane_ea = j->data_ea[c_idx];
+  const int32_t stride    = j->linesize[c_idx];
+
+  if (!need_borders) {
+    /* Band SAO uses only interior CTB pixels: 16B-aligned direct DMA avoids borders & memcpy */
+    const uint32_t bytes = (uint32_t)w << pshift;
+    if (((plane_ea | (uint32_t)stride | bytes | ((uint32_t)x_p << pshift)) & 15u) == 0u) {
+      uint32_t active_mask = 0;
+      for (int y = 0; y < h; y++) {
+        uint32_t tag = (uint32_t)(1 + (y & 15));
+        if (y >= 16)
+          spu_dma_wait(tag);
+        uint64_t row_ea = plane_ea + (int64_t)(y_p + y) * stride + ((uint64_t)x_p << pshift);
+        uint8_t *drow   = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
+        spu_dma_get_async(drow, row_ea, bytes, tag);
+        active_mask |= (1u << tag);
+      }
+      spu_dma_wait_mask(active_mask);
+      return;
+    }
+  }
+
   const int rx_has_left  = (rx > 0);
-  const int rx_has_right = (x_p + w < width_p);
-  const int ry_has_top   = (ry > 0);
-  const int ry_has_bot   = (ry + 1 < (int)j->ctb_height);
+  const int rx_has_right = need_borders && (x_p + w < width_p);
+  const int ry_has_top   = need_borders && (ry > 0);
+  const int ry_has_bot   = need_borders && (ry + 1 < (int)j->ctb_height);
 
   const int fetch_x   = x_p;
   const int fetch_len = (w + (rx_has_right ? 1 : 0)) << pshift;
@@ -456,8 +500,6 @@ static void load_sao_tile(const hevc_spu_job_t *j, int c_idx, int rx, int ry,
   }
 
   /* Interior rows [0..h-1] + right neighbor pixel (8-deep async DMA pipeline) */
-  const uint64_t plane_ea = j->data_ea[c_idx];
-  const int32_t stride    = j->linesize[c_idx];
   const int pipe_slots    = 8; /* 8 * 256 = 2048 <= sizeof(ls_row_dma) */
   uint8_t *ptrs[8];
   const int prefetch = h < pipe_slots ? h : pipe_slots;
@@ -576,14 +618,25 @@ void hevc_spu_sao_rows(const hevc_spu_job_t *j)
       if (h <= 0)
         continue;
 
-      /* Fetch pre-SAO top and bottom borders for this CTB row and plane */
+      /* Fetch pre-SAO top and bottom borders only if at least one CTU uses non-zero Edge SAO */
+      int row_needs_edge = 0;
+      for (int rx = 0; rx < ctb_w; rx++) {
+        const hevc_spu_sao_ctb_t *cs = &ls_sao_curr[rx];
+        if (cs->type_idx[c_idx] == HEVC_SAO_EDGE &&
+            (cs->offset_val[c_idx][0] | cs->offset_val[c_idx][1] |
+             cs->offset_val[c_idx][2] | cs->offset_val[c_idx][3] |
+             cs->offset_val[c_idx][4]) != 0) {
+          row_needs_edge = 1;
+          break;
+        }
+      }
       const uint32_t hb_stride = (uint32_t)width_p << pshift;
-      if (ry > 0 && j->sao_hborder_ea[c_idx]) {
+      if (row_needs_edge && ry > 0 && j->sao_hborder_ea[c_idx]) {
         uint8_t *raw = spu_dma_get_unaligned(ls_row_dma,
             j->sao_hborder_ea[c_idx] + (uint64_t)(2 * ry) * hb_stride, hb_stride, SPU_DMA_TAG);
         memcpy(ls_hb_top, raw, hb_stride);
       }
-      if (ry + 1 < ctb_h && j->sao_hborder_ea[c_idx]) {
+      if (row_needs_edge && ry + 1 < ctb_h && j->sao_hborder_ea[c_idx]) {
         uint8_t *raw = spu_dma_get_unaligned(ls_row_dma,
             j->sao_hborder_ea[c_idx] + (uint64_t)(2 * ry + 1) * hb_stride, hb_stride, SPU_DMA_TAG);
         memcpy(ls_hb_bot, raw, hb_stride);
@@ -600,12 +653,16 @@ void hevc_spu_sao_rows(const hevc_spu_job_t *j)
         const int non_zero_sao = (sao->offset_val[c_idx][0] | sao->offset_val[c_idx][1] |
                                   sao->offset_val[c_idx][2] | sao->offset_val[c_idx][3] |
                                   sao->offset_val[c_idx][4]) != 0;
-        const int next_needs_left = (rx + 1 < ctb_w) &&
-          (ls_sao_curr[rx + 1].type_idx[c_idx] == HEVC_SAO_BAND ||
-           ls_sao_curr[rx + 1].type_idx[c_idx] == HEVC_SAO_EDGE);
+        const hevc_spu_sao_ctb_t *ns = (rx + 1 < ctb_w) ? &ls_sao_curr[rx + 1] : NULL;
+        const int next_needs_left = ns != NULL &&
+          ns->type_idx[c_idx] == HEVC_SAO_EDGE &&
+          ns->eo_class[c_idx] != 1 &&
+          (ns->offset_val[c_idx][0] | ns->offset_val[c_idx][1] |
+           ns->offset_val[c_idx][2] | ns->offset_val[c_idx][3] |
+           ns->offset_val[c_idx][4]) != 0;
 
         if ((type == HEVC_SAO_BAND || type == HEVC_SAO_EDGE) && non_zero_sao) {
-          load_sao_tile(j, c_idx, rx, ry, x_p, y_p, w, h, width_p);
+          load_sao_tile(j, c_idx, rx, ry, x_p, y_p, w, h, width_p, type == HEVC_SAO_EDGE);
 
           int16_t next_left_col[SAO_LS_ROWS];
           if (next_needs_left) {

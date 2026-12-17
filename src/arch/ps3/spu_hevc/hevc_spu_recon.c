@@ -230,11 +230,26 @@ static void fetch_ref_window_start(ref_fetch_state_t *st,
   }
 
   /* Clipped/replicated border path: batch distinct valid rows with mfc_getl when stride allows */
-  int cx0 = clamp_i32(rx0, 0, pw - 1);
-  int cx1 = clamp_i32(rx1, 0, pw - 1);
-  int cw  = cx1 - cx0 + 1;
-  int pad_l = cx0 - rx0;
-  int pad_r = rx1 - cx1;
+  int cx0, cx1, cw, pad_l, pad_r;
+  if (rx0 >= pw) {
+    cx0   = pw - 1;
+    cx1   = pw - 1;
+    cw    = 1;
+    pad_l = 0;
+    pad_r = ww - 1;
+  } else if (rx1 < 0) {
+    cx0   = 0;
+    cx1   = 0;
+    cw    = 1;
+    pad_l = ww - 1;
+    pad_r = 0;
+  } else {
+    cx0   = clamp_i32(rx0, 0, pw - 1);
+    cx1   = clamp_i32(rx1, 0, pw - 1);
+    cw    = cx1 - cx0 + 1;
+    pad_l = cx0 - rx0;
+    pad_r = rx1 - cx1;
+  }
 
   int y_top = (ry0 < 0) ? -ry0 : 0;
   if (y_top > hh) y_top = hh;
