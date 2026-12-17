@@ -179,7 +179,7 @@ typedef struct {
   uint8_t  pending;
   uint8_t  mode; /* 0 = done, 1 = pad top/bot, 2 = memmove + pad l/r/top/bot */
   int      bpp, hh, cw, pad_l, pad_r, y_top, y_bot, n_valid;
-  uint32_t al_len, off, row_bytes, ext_before;
+  uint32_t al_len, off, row_bytes, ext_xb, ext_yb;
 } ref_fetch_state_t;
 
 static void fetch_ref_window_start(ref_fetch_state_t *st,
@@ -189,24 +189,25 @@ static void fetch_ref_window_start(ref_fetch_state_t *st,
                                    uint64_t plane_ea, int32_t linesize,
                                    int pw, int ph, int bd,
                                    int x_off, int y_off, int w, int h,
-                                   int ext_before, int ext_after)
+                                   int ext_xb, int ext_xa, int ext_yb, int ext_ya)
 {
   const int bpp = (bd > 8) ? 2 : 1;
-  const int ww = w + ext_before + ext_after;
-  const int hh = h + ext_before + ext_after;
-  const int rx0 = x_off - ext_before;
-  const int ry0 = y_off - ext_before;
+  const int ww = w + ext_xb + ext_xa;
+  const int hh = h + ext_yb + ext_ya;
+  const int rx0 = x_off - ext_xb;
+  const int ry0 = y_off - ext_yb;
   const int rx1 = rx0 + ww - 1;
   const int ry1 = ry0 + hh - 1;
 
-  st->buf        = buf;
-  st->max_str    = max_str;
-  st->tag        = dma_tag;
-  st->pending    = 0;
-  st->mode       = 0;
-  st->bpp        = bpp;
-  st->hh         = hh;
-  st->ext_before = (uint32_t)ext_before;
+  st->buf     = buf;
+  st->max_str = max_str;
+  st->tag     = dma_tag;
+  st->pending = 0;
+  st->mode    = 0;
+  st->bpp     = bpp;
+  st->hh      = hh;
+  st->ext_xb  = (uint32_t)ext_xb;
+  st->ext_yb  = (uint32_t)ext_yb;
 
   /* Fast interior path: all pixels inside [0..pw-1] x [0..ph-1], aligned MFC list */
   if (rx0 >= 0 && ry0 >= 0 && rx1 < pw && ry1 < ph && ((uint32_t)linesize & 15u) == 0u) {
@@ -224,7 +225,7 @@ static void fetch_ref_window_start(ref_fetch_state_t *st,
       mfc_getl(buf, ea_al, lst, (uint32_t)hh * (uint32_t)sizeof(mfc_list_element_t), dma_tag, 0, 0);
       st->pending = 1;
       st->stride  = al_len;
-      st->ret_ptr = buf + off + (uint32_t)ext_before * (al_len + (uint32_t)bpp);
+      st->ret_ptr = buf + off + (uint32_t)ext_yb * al_len + (uint32_t)ext_xb * (uint32_t)bpp;
       return;
     }
   }
@@ -286,7 +287,7 @@ static void fetch_ref_window_start(ref_fetch_state_t *st,
                  (uint32_t)n_valid * (uint32_t)sizeof(mfc_list_element_t), dma_tag, 0, 0);
         st->mode    = 1;
         st->stride  = al_len;
-        st->ret_ptr = buf + off + (uint32_t)ext_before * (al_len + (uint32_t)bpp);
+        st->ret_ptr = buf + off + (uint32_t)ext_yb * al_len + (uint32_t)ext_xb * (uint32_t)bpp;
         return;
       }
 
@@ -294,7 +295,7 @@ static void fetch_ref_window_start(ref_fetch_state_t *st,
                (uint32_t)n_valid * (uint32_t)sizeof(mfc_list_element_t), dma_tag, 0, 0);
       st->mode    = 2;
       st->stride  = max_str;
-      st->ret_ptr = buf + (uint32_t)ext_before * (max_str + (uint32_t)bpp);
+      st->ret_ptr = buf + (uint32_t)ext_yb * max_str + (uint32_t)ext_xb * (uint32_t)bpp;
       return;
     }
   }
@@ -320,7 +321,7 @@ static void fetch_ref_window_start(ref_fetch_state_t *st,
     }
   }
   st->stride  = max_str;
-  st->ret_ptr = buf + (uint32_t)ext_before * (max_str + (uint32_t)bpp);
+  st->ret_ptr = buf + (uint32_t)ext_yb * max_str + (uint32_t)ext_xb * (uint32_t)bpp;
 }
 
 static uint8_t *fetch_ref_window_finish(ref_fetch_state_t *st, uint32_t *out_ls_stride)
@@ -652,21 +653,35 @@ static inline void mc_copy_shift(int16_t *dst_tmp, const uint8_t *src_b, uint32_
       dst_tmp += 64;
     }
   } else {
-    for (int y = 0; y < h; y++) {
-      const uint16_t *s = (const uint16_t *)(const void *)(src_b + (ptrdiff_t)y * src_str_b);
-      int x = 0;
-      for (; x + 8 <= w; x += 8) {
-        vec_short8 v = (vec_short8)load_unaligned_vec16(s + x);
-        *(vec_short8 *)(void *)(dst_tmp + x) = spu_sl(v, (unsigned int)sh);
+    if ((src_str_b & 15u) == 0u && w >= 8) {
+      const uint32_t off = (uint32_t)((uintptr_t)src_b & 15u);
+      const vec_uchar16 pat = make_unaligned_pat(off);
+      for (int y = 0; y < h; y++) {
+        const uint16_t *s = (const uint16_t *)(const void *)(src_b + (ptrdiff_t)y * src_str_b);
+        int x = 0;
+        for (; x + 8 <= w; x += 8)
+          *(vec_short8 *)(void *)(dst_tmp + x) = spu_sl(load_s16x8_pat(s + x, off, pat), (unsigned int)sh);
+        for (; x < w; x++)
+          dst_tmp[x] = (int16_t)(s[x] << sh);
+        dst_tmp += 64;
       }
-      for (; x < w; x++)
-        dst_tmp[x] = (int16_t)(s[x] << sh);
-      dst_tmp += 64;
+    } else {
+      for (int y = 0; y < h; y++) {
+        const uint16_t *s = (const uint16_t *)(const void *)(src_b + (ptrdiff_t)y * src_str_b);
+        int x = 0;
+        for (; x + 8 <= w; x += 8) {
+          vec_short8 v = (vec_short8)load_unaligned_vec16(s + x);
+          *(vec_short8 *)(void *)(dst_tmp + x) = spu_sl(v, (unsigned int)sh);
+        }
+        for (; x < w; x++)
+          dst_tmp[x] = (int16_t)(s[x] << sh);
+        dst_tmp += 64;
+      }
     }
   }
 }
 
-static void mc_filter_qpel_raw(int16_t *dst_tmp, const uint8_t *src_b, uint32_t src_str_b,
+static void __attribute__((optimize("O3"))) mc_filter_qpel_raw(int16_t *dst_tmp, const uint8_t *src_b, uint32_t src_str_b,
                                int bd, int mx, int my, int w, int h)
 {
   const int bpp = (bd > 8) ? 2 : 1;
@@ -906,7 +921,7 @@ static void mc_filter_qpel_raw(int16_t *dst_tmp, const uint8_t *src_b, uint32_t 
   }
 }
 
-static void mc_filter_epel_raw(int16_t *dst_tmp, const uint8_t *src_b, uint32_t src_str_b,
+static void __attribute__((optimize("O3"))) mc_filter_epel_raw(int16_t *dst_tmp, const uint8_t *src_b, uint32_t src_str_b,
                                int bd, int mx, int my, int w, int h)
 {
   const int bpp = (bd > 8) ? 2 : 1;
@@ -1147,7 +1162,8 @@ static void mc_plane_start(mc_plane_fetch_t *pf,
     fetch_ref_window_start(&pf->st0, buf0, max_str, lst0, tag0, scr0,
                            hdr->ref_ea[ref_slot][plane], hdr->ref_ls[ref_slot][plane],
                            pw, ph, bd, x_off, y_off, w, h,
-                           (mx || my) ? ext_b : 0, (mx || my) ? ext_a : 0);
+                           mx ? ext_b : 0, mx ? ext_a : 0,
+                           my ? ext_b : 0, my ? ext_a : 0);
   } else {
     const int mx0 = (plane == 0) ? (rec->mv0x & 3) : (rec->mv0x & 7);
     const int my0 = (plane == 0) ? (rec->mv0y & 3) : (rec->mv0y & 7);
@@ -1164,11 +1180,13 @@ static void mc_plane_start(mc_plane_fetch_t *pf,
     fetch_ref_window_start(&pf->st0, buf0, max_str, lst0, tag0, scr0,
                            hdr->ref_ea[rec->ref0][plane], hdr->ref_ls[rec->ref0][plane],
                            pw, ph, bd, x_off0, y_off0, w, h,
-                           (mx0 || my0) ? ext_b : 0, (mx0 || my0) ? ext_a : 0);
+                           mx0 ? ext_b : 0, mx0 ? ext_a : 0,
+                           my0 ? ext_b : 0, my0 ? ext_a : 0);
     fetch_ref_window_start(&pf->st1, buf1, max_str, lst1, tag1, scr1,
                            hdr->ref_ea[rec->ref1][plane], hdr->ref_ls[rec->ref1][plane],
                            pw, ph, bd, x_off1, y_off1, w, h,
-                           (mx1 || my1) ? ext_b : 0, (mx1 || my1) ? ext_a : 0);
+                           mx1 ? ext_b : 0, mx1 ? ext_a : 0,
+                           my1 ? ext_b : 0, my1 ? ext_a : 0);
   }
 }
 
@@ -1368,6 +1386,11 @@ static void mc_plane_finish(uint8_t *ctb_dst, int dst_stride_px,
         const uint32_t align_type = ((((uint32_t)dst_stride_px * 2u) & 15u) == 0u && w >= 8)
           ? ((((uintptr_t)dp0 & 15u) == 0u) ? 0u : ((((uintptr_t)dp0 & 15u) == 8u && (uintptr_t)dp0 >= (uintptr_t)ctb_dst + 8u) ? 1u : 2u))
           : 2u;
+        const uint32_t off0 = ((r0_str & 15u) == 0u) ? (uint32_t)((uintptr_t)r0_p & 15u) : 0u;
+        const uint32_t off1 = ((r1_str & 15u) == 0u) ? (uint32_t)((uintptr_t)r1_p & 15u) : 0u;
+        const int const_both = (((r0_str | r1_str) & 15u) == 0u);
+        const vec_uchar16 pat0 = make_unaligned_pat(off0);
+        const vec_uchar16 pat1 = make_unaligned_pat(off1);
         for (int y = 0; y < h; y++) {
           const uint16_t *p0 = (const uint16_t *)(const void *)(r0_p + (ptrdiff_t)y * r0_str);
           const uint16_t *p1 = (const uint16_t *)(const void *)(r1_p + (ptrdiff_t)y * r1_str);
@@ -1375,20 +1398,20 @@ static void mc_plane_finish(uint8_t *ctb_dst, int dst_stride_px,
           int x = 0;
           if (align_type == 0u) {
             for (; x + 8 <= w; x += 8) {
-              vec_short8 a = (vec_short8)load_unaligned_vec16(p0 + x);
-              vec_short8 b = (vec_short8)load_unaligned_vec16(p1 + x);
+              vec_short8 a = const_both ? load_s16x8_pat(p0 + x, off0, pat0) : (vec_short8)load_unaligned_vec16(p0 + x);
+              vec_short8 b = const_both ? load_s16x8_pat(p1 + x, off1, pat1) : (vec_short8)load_unaligned_vec16(p1 + x);
               *(vec_short8 *)(void *)(dp + x) = (vec_short8)spu_rlmask((vec_ushort8)spu_add(spu_add(a, b), v_one), -1);
             }
           } else if (align_type == 1u) {
             for (; x + 8 <= w; x += 8) {
-              vec_short8 a = (vec_short8)load_unaligned_vec16(p0 + x);
-              vec_short8 b = (vec_short8)load_unaligned_vec16(p1 + x);
+              vec_short8 a = const_both ? load_s16x8_pat(p0 + x, off0, pat0) : (vec_short8)load_unaligned_vec16(p0 + x);
+              vec_short8 b = const_both ? load_s16x8_pat(p1 + x, off1, pat1) : (vec_short8)load_unaligned_vec16(p1 + x);
               store_u16x8_rmw8(dp + x, (vec_short8)spu_rlmask((vec_ushort8)spu_add(spu_add(a, b), v_one), -1));
             }
           } else {
             for (; x + 8 <= w; x += 8) {
-              vec_short8 a = (vec_short8)load_unaligned_vec16(p0 + x);
-              vec_short8 b = (vec_short8)load_unaligned_vec16(p1 + x);
+              vec_short8 a = const_both ? load_s16x8_pat(p0 + x, off0, pat0) : (vec_short8)load_unaligned_vec16(p0 + x);
+              vec_short8 b = const_both ? load_s16x8_pat(p1 + x, off1, pat1) : (vec_short8)load_unaligned_vec16(p1 + x);
               vec_short8 avg = (vec_short8)spu_rlmask((vec_ushort8)spu_add(spu_add(a, b), v_one), -1);
               store_u16x8_safe(dp + x, (uint16_t *)(void *)ctb_dst, avg);
             }
@@ -1683,7 +1706,7 @@ static void transpose_8x8_s16(vec_short8 r[8])
   r[6] = spu_shuffle(b3, b7, p64l); r[7] = spu_shuffle(b3, b7, p64h);
 }
 
-static void spu_transpose_s16(int16_t *p, int H)
+static void __attribute__((optimize("O3"))) spu_transpose_s16(int16_t *p, int H)
 {
   for (int ty = 0; ty < H; ty += 8) {
     vec_short8 d[8];
@@ -1707,7 +1730,7 @@ static void spu_transpose_s16(int16_t *p, int H)
 }
 
 /* 8-column SIMD IDCT pass (H in {8, 16, 32}; p points to 8-aligned column block) */
-static void spu_idct_cols8(int16_t *p, int H, const uint8_t *col_lim, int add, int shift)
+static void __attribute__((optimize("O3"))) spu_idct_cols8(int16_t *p, int H, const uint8_t *col_lim, int add, int shift)
 {
   const int half = H >> 1;
   const int lim_max = (int)col_lim[0];
