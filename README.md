@@ -14,7 +14,7 @@
 
 > [!IMPORTANT]
 > - **Experimental HEVC Decoder First:** This repository exists primarily as a proof-of-concept and engineering experiment to harness PS3 hardware (Cell SPEs + RSX) for modern H.265/HEVC decoding.
-> - **Not a Long-Term Media Player Maintenance Project:** General media player features, UI/plugin additions, unrelated bug fixes, and long-term maintenance of the surrounding media player are **not** primary goals of this repository.
+> - **Not Media Player Maintenance Project:** General media player features, UI/plugin additions, unrelated bug fixes, and long-term maintenance of the surrounding media player are **not** primary goals of this repository.
 > - **Open Reuse with Attribution:** Anyone is welcome to take, adapt, and modify this SPU/RSX HEVC decoder implementation for use in other video players or PS3 homebrew projects—**provided clear credit is given** to where this decoder originated (`fendimaharsi0-sketch` / `PS3-Movian-HEVC`).
 
 ---
