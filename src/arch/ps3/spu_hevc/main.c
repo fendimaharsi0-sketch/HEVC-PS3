@@ -22,6 +22,7 @@
 
 void hevc_spu_deblock_v(const hevc_spu_job_t *j);
 void hevc_spu_deblock_h(const hevc_spu_job_t *j);
+void hevc_spu_deblock_vh(const hevc_spu_job_t *j);
 void hevc_spu_sao_rows(const hevc_spu_job_t *j);
 void hevc_spu_pack_rsx(const hevc_spu_job_t *j);
 void hevc_spu_recon_rows(const hevc_spu_job_t *j);
@@ -67,6 +68,9 @@ int main(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
         break;
       case HEVC_SPU_CMD_DEBLOCK_H:
         hevc_spu_deblock_h(&ls_job);
+        break;
+      case HEVC_SPU_CMD_DEBLOCK_VH:
+        hevc_spu_deblock_vh(&ls_job);
         break;
       case HEVC_SPU_CMD_SAO_ROWS:
         hevc_spu_sao_rows(&ls_job);

@@ -24,6 +24,7 @@ enum {
   HEVC_SPU_CMD_SAO_ROWS   = 3, /* SAO band + edge filter across ctb_y_start..ctb_y_end */
   HEVC_SPU_CMD_PACK_RSX   = 4, /* 10-bit->8-bit dither pack or 8-bit aligned copy to RSX buffer */
   HEVC_SPU_CMD_RECON_ROWS = 5, /* Wavefront CTU recon (MC + Intra + Deq/IDCT/AddRes) */
+  HEVC_SPU_CMD_DEBLOCK_VH = 6, /* Fused vertical + horizontal deblocking per CTB row */
 };
 
 /* Recon record opcodes (emitted by PPU per CTU in main memory rec_ea) */

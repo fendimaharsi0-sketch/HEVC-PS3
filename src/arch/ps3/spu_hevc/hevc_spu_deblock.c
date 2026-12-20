@@ -39,18 +39,21 @@ uint8_t         hevc_spu_ls_pix[LS_MAX_ROWS * LS_PITCH_PX * 2] __attribute__((al
 uint8_t         hevc_spu_ls_dma[MAX_WIDTH * 2 + 64]            __attribute__((aligned(16)));
 #define ls_pix  hevc_spu_ls_pix
 #define ls_dma  hevc_spu_ls_dma
-static uint8_t  ls_bs0[MAX_WIDTH / 4 + 64]            __attribute__((aligned(16)));
-static uint8_t  ls_bs1[MAX_WIDTH / 4 + 64]            __attribute__((aligned(16)));
-static int8_t   ls_qp_prev[MAX_WIDTH / 4 + 64]        __attribute__((aligned(16)));
-static int8_t   ls_qp_curr[MAX_WIDTH / 4 + 64]        __attribute__((aligned(16)));
-static uint8_t  ls_pcm_prev[MAX_WIDTH / 4 + 64]       __attribute__((aligned(16)));
-static uint8_t  ls_pcm_curr[MAX_WIDTH / 4 + 64]       __attribute__((aligned(16)));
 static hevc_spu_deblock_ctb_t ls_db[128]              __attribute__((aligned(16)));
 static uint32_t ls_db_atomic[32]                      __attribute__((aligned(128)));
 
-/* SAO LS buffers are idle during DEBLOCK_V / DEBLOCK_H and hold 1-CTB-row metadata */
+/* SAO LS buffers are idle during deblock and hold 1-CTB-row metadata.
+ * hevc_spu_sao_src (10,880 B) layout during deblock:
+ *   [0..8,704)   cached-mode bs rows / uncached row scratch / fused V-bs rows
+ *   [8,704..10,880) pcm rows (2 x 1,088 B, always live) */
 extern uint8_t hevc_spu_sao_src[];
 extern uint8_t hevc_spu_sao_dst[];
+#define ls_bs0      (hevc_spu_sao_src + 0)
+#define ls_bs1      (hevc_spu_sao_src + 1088)
+#define ls_qp_prev  ((int8_t *)(hevc_spu_sao_src + 2176))
+#define ls_qp_curr  ((int8_t *)(hevc_spu_sao_src + 3264))
+#define ls_pcm_prev (hevc_spu_sao_src + 8704)
+#define ls_pcm_curr (hevc_spu_sao_src + 9792)
 
 static inline int db_cache_fits(const hevc_spu_job_t *j)
 {
@@ -1124,3 +1127,297 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_h(const hevc_spu_job_t *j)
     }
   }
 }
+
+/* ============================================================================
+ * r37: Fused vertical + horizontal deblocking per CTB row (TEE-style single
+ * pass over the frame).
+ *
+ * Every CTB row owns a disjoint 4-row-aligned stripe:
+ *   luma   [max(0,y0-4), min(height,y_end-4))  (last row extends to height)
+ *   chroma [max(0,cy0-4), min(ch_h,cy_end-4))  (last row extends to ch_h)
+ * Vertical edges are filtered on every row of the stripe, then the horizontal
+ * edges of the CTB row.  Each stripe is fetched once and stored once instead
+ * of a full-frame V pass plus a full-frame H pass, and the PPU needs one
+ * barrier fewer.  Bit-exact with hevc_spu_deblock_v followed by
+ * hevc_spu_deblock_h.
+ *
+ * Requirements (checked by PPU): log2_ctb_size <= 6, log2_min_cb_size >= 3,
+ * bs_width <= 480, min_cb_width <= 240, ctb_y_start/end or ctr_ea set.
+ * ========================================================================== */
+
+#define FUSED_BS_SLOT 496u   /* bs_width(480) + 16-byte unaligned headroom */
+#define FUSED_QP_SLOT 288u   /* min_cb_width(240) + headroom */
+#define FUSED_HBS_OFF 0u
+#define FUSED_QP_OFF  7936u  /* 16 * FUSED_BS_SLOT */
+
+static void db_prefetch_fused(const hevc_spu_job_t *j,
+                              int y0, int y_end, int y_bot,
+                              const uint8_t *vbs[20], const uint8_t *hbs[16],
+                              const int8_t *qps[12],
+                              int *y_bs_start, int *y_qp_start)
+{
+  const int ybs = (y0 >= 8) ? (y0 - 8) : 0;
+  const int yqp = (y0 >= 8) ? (y0 - 8) : 0;
+  *y_bs_start = ybs;
+  *y_qp_start = yqp;
+
+  /* Vertical-edge bs rows (luma + chroma V) into hevc_spu_sao_src */
+  uint32_t mask = 0;
+  int n = 0;
+  for (int y = ybs; y < y_bot; y += 4) {
+    uint64_t ea = j->vertical_bs_ea + (uint64_t)(y >> 2) * j->bs_width;
+    uint32_t tag = (uint32_t)(1 + n);
+    vbs[n] = spu_dma_get_unaligned_async(
+        hevc_spu_sao_src + (size_t)n * FUSED_BS_SLOT, ea, j->bs_width, tag);
+    mask |= (1u << tag);
+    n++;
+  }
+  spu_dma_wait_mask(mask);
+
+  /* Horizontal-edge bs rows into hevc_spu_sao_dst */
+  mask = 0;
+  n = 0;
+  for (int y = y0; y < y_end; y += 4) {
+    uint64_t ea = j->horizontal_bs_ea + (uint64_t)(y >> 2) * j->bs_width;
+    uint32_t tag = (uint32_t)(1 + n);
+    hbs[n] = spu_dma_get_unaligned_async(
+        hevc_spu_sao_dst + FUSED_HBS_OFF + (size_t)n * FUSED_BS_SLOT, ea, j->bs_width, tag);
+    mask |= (1u << tag);
+    n++;
+  }
+  spu_dma_wait_mask(mask);
+
+  /* qp rows shared by V and H into hevc_spu_sao_dst after the H bs rows */
+  mask = 0;
+  n = 0;
+  const int ymax = (y_bot > y_end) ? (y_bot - 1) : (y_end - 1);
+  for (int y = yqp; y <= ymax; y += 8) {
+    uint64_t ea = j->qp_y_tab_ea + (uint64_t)(y >> j->log2_min_cb_size) * j->min_cb_width;
+    uint32_t tag = (uint32_t)(1 + n);
+    qps[n] = (const int8_t *)spu_dma_get_unaligned_async(
+        hevc_spu_sao_dst + FUSED_QP_OFF + (size_t)n * FUSED_QP_SLOT, ea, j->min_cb_width, tag);
+    mask |= (1u << tag);
+    n++;
+  }
+  spu_dma_wait_mask(mask);
+}
+
+void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j)
+{
+  const int pshift    = (int)j->pixel_shift;
+  const int bd_shift  = (int)j->bit_depth - 8;
+  const int max_pix   = (1 << j->bit_depth) - 1;
+  const int ctb_size  = 1 << j->log2_ctb_size;
+  const int ctb_w     = (int)j->ctb_width;
+  const int width     = (int)j->width;
+  const int height    = (int)j->height;
+  const int ls_stride = LS_PITCH_PX << pshift;
+  const int px_sz     = 1 << pshift;
+  const int cw_tot    = width >> 1;
+  const uint64_t ctr_ea = ((uint64_t)j->pad[3] << 32) | (uint64_t)j->pad[2];
+
+  for (uint32_t y_ctb = ctr_ea ? spu_dma_fetch_add32(ctr_ea, 1u, ls_db_atomic) : j->ctb_y_start;
+       ctr_ea ? (y_ctb < j->ctb_height) : (y_ctb < j->ctb_y_end);
+       y_ctb = ctr_ea ? spu_dma_fetch_add32(ctr_ea, 1u, ls_db_atomic) : (y_ctb + 1u)) {
+    const int y0    = (int)(y_ctb << j->log2_ctb_size);
+    const int y_end = (y0 + ctb_size < height) ? (y0 + ctb_size) : height;
+    const int y_top = (y0 >= 4) ? (y0 - 4) : 0;
+    const int y_bot = (y_end < height) ? (y_end - 4) : y_end;
+    const int rows  = y_bot - y_top;
+    if (rows <= 0)
+      continue;
+
+    uint32_t db_bytes = (uint32_t)ctb_w * sizeof(hevc_spu_deblock_ctb_t);
+    uint8_t *db_raw = spu_dma_get_unaligned(ls_dma,
+        j->deblock_ea + (uint64_t)y_ctb * db_bytes, db_bytes, SPU_DMA_TAG);
+    memcpy(ls_db, db_raw, db_bytes);
+
+    /* Top 4 luma rows of this stripe belong to the previous CTB row and use its
+     * deblock tc/beta offsets (the horizontal pass still uses this row's). */
+    hevc_spu_deblock_ctb_t db_prev[64];
+    if (y0 > 0) {
+      uint8_t *raw = spu_dma_get_unaligned(ls_dma,
+          j->deblock_ea + (uint64_t)(y_ctb - 1u) * db_bytes, db_bytes, SPU_DMA_TAG);
+      memcpy(db_prev, raw, db_bytes);
+    }
+
+    const uint8_t *vbs[20];
+    const uint8_t *hbs[16];
+    const int8_t  *qps[12];
+    int y_bs_start = 0, y_qp_start = 0;
+    db_prefetch_fused(j, y0, y_end, y_bot, vbs, hbs, qps, &y_bs_start, &y_qp_start);
+
+    /* ---- Luma ---- */
+    for (int xb = 0; xb < width; xb += CHUNK_W) {
+      const int cw = (xb + CHUNK_W <= width) ? CHUNK_W : (width - xb);
+      const int more = (xb + cw < width);
+      const int fetch_w = more ? (cw + 16) : cw;
+      const int store_w = more ? (cw + 8) : cw;
+      fetch_stripe(j->data_ea[0], j->linesize[0], pshift, xb, y_top, fetch_w, rows, 0);
+
+      /* Vertical edges on every row of the stripe (4-row groups) */
+      const int x_start = (xb == 0) ? 8 : (xb + 8);
+      const int x_end = more ? (xb + cw) : (((width - 1) >> 3) << 3);
+      for (int y = y_top; y < y_bot; y += 4) {
+        const uint8_t *bs_p = vbs[(y - y_bs_start) >> 2];
+        const int8_t  *qp_p = qps[(y - y_qp_start) >> 3];
+        if (j->pcmf)
+          fetch_pcm_row(j, ls_pcm_prev, y);
+        const int ry = y - y_top;
+        const hevc_spu_deblock_ctb_t *db_row = (y < y0) ? db_prev : ls_db;
+        for (int x = x_start; x <= x_end; x += 8) {
+          const int bs0 = bs_p[x >> 2];
+          if (!bs0)
+            continue;
+          const int ctb_x = x >> j->log2_ctb_size;
+          const int tc_offset   = db_row[ctb_x].tc_offset;
+          const int beta_offset = db_row[ctb_x].beta_offset;
+          const int qp = (qp_p[(x - 1) >> j->log2_min_cb_size] +
+                          qp_p[x >> j->log2_min_cb_size] + 1) >> 1;
+          const int beta = betatable[clip_i32(qp + beta_offset, 0, 51)];
+          const int tc[2] = { tc_calc(qp, bs0, tc_offset), 0 };
+          uint8_t no_p[2] = { 0, 0 }, no_q[2] = { 0, 0 };
+          if (j->pcmf) {
+            no_p[0] = pcm_at(j, ls_pcm_prev, x - 1);
+            no_q[0] = pcm_at(j, ls_pcm_prev, x);
+          }
+          uint8_t *pix = ls_pix + ry * ls_stride + ((x - xb) << pshift);
+          filter_luma_edge_4(pix, px_sz, ls_stride, pshift, bd_shift, max_pix, beta, tc, no_p, no_q);
+        }
+      }
+
+      /* Horizontal edges of the CTB row (8-column groups) */
+      for (int y = y0; y < y_end; y += 8) {
+        if (y == 0)
+          continue;
+        const uint8_t *bs_p = hbs[(y - y0) >> 2];
+        const int8_t  *qpp_p = qps[(y - 1 - y_qp_start) >> 3];
+        const int8_t  *qpc_p = qps[(y - y_qp_start) >> 3];
+        if (j->pcmf) {
+          fetch_pcm_row(j, ls_pcm_prev, y - 1);
+          fetch_pcm_row(j, ls_pcm_curr, y);
+        }
+        const int ry = y - y_top;
+        for (int x = xb; x < xb + cw; x += 8) {
+          const int bs0 = bs_p[x >> 2];
+          const int bs1 = bs_p[(x + 4) >> 2];
+          if (!bs0 && !bs1)
+            continue;
+          const int ctb_x = x >> j->log2_ctb_size;
+          const int tc_offset   = ls_db[ctb_x].tc_offset;
+          const int beta_offset = ls_db[ctb_x].beta_offset;
+          const int qp = (qpp_p[x >> j->log2_min_cb_size] +
+                          qpc_p[x >> j->log2_min_cb_size] + 1) >> 1;
+          const int beta = betatable[clip_i32(qp + beta_offset, 0, 51)];
+          const int tc[2] = {
+            bs0 ? tc_calc(qp, bs0, tc_offset) : 0,
+            bs1 ? tc_calc(qp, bs1, tc_offset) : 0
+          };
+          uint8_t no_p[2] = { 0, 0 }, no_q[2] = { 0, 0 };
+          if (j->pcmf) {
+            no_p[0] = pcm_at(j, ls_pcm_prev, x);
+            no_p[1] = pcm_at(j, ls_pcm_prev, x + 4);
+            no_q[0] = pcm_at(j, ls_pcm_curr, x);
+            no_q[1] = pcm_at(j, ls_pcm_curr, x + 4);
+          }
+          uint8_t *pix = ls_pix + ry * ls_stride + ((x - xb) << pshift);
+          filter_luma_edge_4(pix, ls_stride, px_sz, pshift, bd_shift, max_pix, beta, tc, no_p, no_q);
+        }
+      }
+
+      store_stripe(j->data_ea[0], j->linesize[0], pshift, xb, y_top, store_w, rows, 0);
+    }
+
+    /* ---- Chroma ---- */
+    if (j->chroma_format_idc && cw_tot > 0) {
+      const int cy_end = y_end >> 1;
+      const int cy_top = (y0 >= 8) ? ((y0 >> 1) - 4) : 0;
+      const int cy_bot = (y_end < height) ? (cy_end - 4) : cy_end;
+      const int ch_rows = cy_bot - cy_top;
+      if (ch_rows > 0) {
+        for (int chroma = 1; chroma <= 2; chroma++) {
+          for (int xb = 0; xb < cw_tot; xb += CHUNK_W) {
+            const int cw = (xb + CHUNK_W <= cw_tot) ? CHUNK_W : (cw_tot - xb);
+            const int more = (xb + cw < cw_tot);
+            const int fetch_w = more ? (cw + 16) : cw;
+            const int store_w = more ? (cw + 8) : cw;
+            fetch_stripe(j->data_ea[chroma], j->linesize[chroma], pshift, xb, cy_top, fetch_w, ch_rows, 0);
+
+            /* Chroma vertical edges: 4-row chroma groups, edges at chroma x multiples of 8 */
+            const int xc_start = (xb == 0) ? 8 : (xb + 8);
+            const int xc_end = more ? (xb + cw) : (((cw_tot - 1) >> 3) << 3);
+            for (int c = cy_top; c < cy_bot; c += 4) {
+              const int ly = c << 1;
+              const uint8_t *bs_p = vbs[(ly - y_bs_start) >> 2];
+              const int8_t  *qp_p = qps[(ly - y_qp_start) >> 3];
+              if (j->pcmf)
+                fetch_pcm_row(j, ls_pcm_prev, ly);
+              const int ry = c - cy_top;
+              const hevc_spu_deblock_ctb_t *db_row = (ly < y0) ? db_prev : ls_db;
+              for (int xc = xc_start; xc <= xc_end; xc += 8) {
+                const int bs0 = bs_p[xc >> 1];
+                if (bs0 != 2)
+                  continue;
+                const int lx = xc << 1;
+                const int ctb_x = lx >> j->log2_ctb_size;
+                const int tc_offset = db_row[ctb_x].tc_offset;
+                const int qp = (qp_p[(lx - 1) >> j->log2_min_cb_size] +
+                                qp_p[lx >> j->log2_min_cb_size] + 1) >> 1;
+                const int c_tc[2] = { chroma_tc(j, qp, chroma, tc_offset), 0 };
+                uint8_t no_p[2] = { 0, 0 }, no_q[2] = { 0, 0 };
+                if (j->pcmf) {
+                  no_p[0] = pcm_at(j, ls_pcm_prev, lx - 1);
+                  no_q[0] = pcm_at(j, ls_pcm_prev, lx);
+                }
+                uint8_t *pix = ls_pix + ry * ls_stride + ((xc - xb) << pshift);
+                filter_chroma_edge_4(pix, px_sz, ls_stride, pshift, bd_shift, max_pix, c_tc, no_p, no_q);
+              }
+            }
+
+            /* Chroma horizontal edges: luma y multiples of 16, y < y_end */
+            for (int y = y0; y < y_end; y += 16) {
+              if (y == 0)
+                continue;
+              const uint8_t *bs_p = hbs[(y - y0) >> 2];
+              const int8_t  *qpp_p = qps[(y - 1 - y_qp_start) >> 3];
+              const int8_t  *qpc_p = qps[(y - y_qp_start) >> 3];
+              if (j->pcmf) {
+                fetch_pcm_row(j, ls_pcm_prev, y - 1);
+                fetch_pcm_row(j, ls_pcm_curr, y);
+              }
+              const int ry = (y >> 1) - cy_top;
+              for (int lx = xb << 1; lx < (xb + cw) << 1; lx += 16) {
+                const int bs0 = bs_p[lx >> 2];
+                const int bs1 = bs_p[(lx + 8) >> 2];
+                if (bs0 != 2 && bs1 != 2)
+                  continue;
+                const int ctb_x = lx >> j->log2_ctb_size;
+                const int tc_offset = ls_db[ctb_x].tc_offset;
+                const int qp0 = (bs0 == 2) ? ((qpp_p[lx >> j->log2_min_cb_size] +
+                                               qpc_p[lx >> j->log2_min_cb_size] + 1) >> 1) : 0;
+                const int qp1 = (bs1 == 2) ? ((qpp_p[(lx + 8) >> j->log2_min_cb_size] +
+                                               qpc_p[(lx + 8) >> j->log2_min_cb_size] + 1) >> 1) : 0;
+                const int c_tc[2] = {
+                  (bs0 == 2) ? chroma_tc(j, qp0, chroma, tc_offset) : 0,
+                  (bs1 == 2) ? chroma_tc(j, qp1, chroma, tc_offset) : 0
+                };
+                uint8_t no_p[2] = { 0, 0 }, no_q[2] = { 0, 0 };
+                if (j->pcmf) {
+                  no_p[0] = pcm_at(j, ls_pcm_prev, lx);
+                  no_p[1] = pcm_at(j, ls_pcm_prev, lx + 8);
+                  no_q[0] = pcm_at(j, ls_pcm_curr, lx);
+                  no_q[1] = pcm_at(j, ls_pcm_curr, lx + 8);
+                }
+                uint8_t *pix = ls_pix + ry * ls_stride + (((lx >> 1) - xb) << pshift);
+                filter_chroma_edge_4(pix, ls_stride, px_sz, pshift, bd_shift, max_pix, c_tc, no_p, no_q);
+              }
+            }
+
+            store_stripe(j->data_ea[chroma], j->linesize[chroma], pshift, xb, cy_top, store_w, ch_rows, 0);
+          }
+        }
+      }
+    }
+  }
+}
+

@@ -412,6 +412,12 @@ emergency_thread(void *aux)
 /**
  *
  */
+#ifdef PS3_NATIVE_SDK
+/* Old PSL1GHT-built libsmb2.a expects the pre-4.4 newlib ctype pointer. */
+extern const char _ctype_[];
+__attribute__((weak)) char *__ctype_ptr__ = (char *)_ctype_;
+#endif
+
 static void
 ps3_early_init(int argc, char **argv)
 {
@@ -423,10 +429,10 @@ ps3_early_init(int argc, char **argv)
   netInitialize();
   netCtlInit();
 
-  extern void *__netMemory;
+  extern void *__netMemory __attribute__((weak));
   ticks_per_us = Lv2Syscall0(147) / 1000000;
   my_trace("Ticks per µs = %ld  netlib memory at:%p\n",
-           ticks_per_us, __netMemory);
+           ticks_per_us, &__netMemory ? __netMemory : NULL);
 
 
   if(argc == 0) {
@@ -691,7 +697,7 @@ main(int argc, char **argv)
 #endif
 
   TRACE(TRACE_DEBUG, "SYSTEM", "System version %s", gconf.os_info);
-  TRACE(TRACE_INFO, "BUILD", "Movian-HEVC PS3 build [" __DATE__ " " __TIME__ "] HEVC-SPU-AltiVec-CELL-r34");
+  TRACE(TRACE_INFO, "BUILD", "Movian-HEVC PS3 build [" __DATE__ " " __TIME__ "] HEVC-SPU-AltiVec-CELL-r40");
 
   sys_event_queue_attribute_t attr = {
     .attr_protocol = 2,

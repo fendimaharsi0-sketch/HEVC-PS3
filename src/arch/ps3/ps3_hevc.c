@@ -36,7 +36,7 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r34 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r40 (" __DATE__ " " __TIME__ ")"
 
 /* Registration hooks inside ext/ffmpeg/libavcodec/hevc/hevcdec.c */
 extern void ff_ps3_hevc_attach(AVCodecContext *avctx,
@@ -138,6 +138,13 @@ typedef struct ps3_hevc_dec {
   uint32_t             stat_skip_lpf;
   uint32_t             stat_skip_frame;
   int32_t              last_drift_ms;
+  int64_t              last_frame_dur_us;
+  int32_t              attempt_framedrops;
+  int32_t              pkts_without_output;
+  int                  key_seek_active;
+  int32_t              key_seek_pkts;
+  int32_t              key_cooldown;
+  uint32_t             stat_key_jumps;
   /* Async SPU worker + 1-frame deferred RSX delivery */
   hts_mutex_t          async_lock;
   hts_cond_t           async_req_cond;
@@ -778,7 +785,7 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
   hevc_get_mem_mb(&sfree, &hused);
 
   TRACE(TRACE_INFO, "PS3_HEVC",
-        "[PERF] f=%u fps=%u.%u dec=%u.%ums(max=%u.%u) [ctu=%u.%u intra=%u.%u mc=%u.%u(px=%u.%u,w=%u) tu=%u.%u(tx=%u.%u)] spu_ent=%u.%ums spu_rec=%u.%ums spu_flt=%u.%ums spu_w=%u.%ums spu_pck=%u.%ums dlv=%u.%ums cell=%u lavc=%u wait=%u/%u skip=%u/%u drift=%dms sys=%uMB heap=%uMB",
+        "[PERF] f=%u fps=%u.%u dec=%u.%ums(max=%u.%u) [ctu=%u.%u intra=%u.%u mc=%u.%u(px=%u.%u,w=%u) tu=%u.%u(tx=%u.%u)] spu_ent=%u.%ums spu_rec=%u.%ums spu_flt=%u.%ums spu_w=%u.%ums spu_pck=%u.%ums dlv=%u.%ums cell=%u lavc=%u wait=%u/%u skip=%u/%u(b=%d,k=%u) drift=%dms sys=%uMB heap=%uMB",
         hd->total_frames,
         fps_x10 / 10u, fps_x10 % 10u,
         dec_x10 / 10u, dec_x10 % 10u,
@@ -798,6 +805,8 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
         hd->stat_cell_frames, hd->stat_lavc_frames,
         hd->stat_cell_waits, hd->stat_cell_timeouts,
         hd->stat_skip_lpf, hd->stat_skip_frame,
+        (int)hd->attempt_framedrops,
+        hd->stat_key_jumps,
         (int)hd->last_drift_ms, sfree, hused);
 
   uint32_t sp_tot   = (uint32_t)((hd->win_spu_prof[0] / hd->win_frames) / tb_per_x10);
@@ -927,6 +936,8 @@ static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
     duration = 1000000LL * ctx->framerate.den / ctx->framerate.num;
   if (duration < 10000)
     duration = 40000;
+  if (duration <= 100000)
+    hd->last_frame_dur_us = duration;
 
   fi.fi_width       = w;
   fi.fi_height      = h;
@@ -1073,25 +1084,70 @@ static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
   }
 }
 
-/* ---------- Closed-Loop Audio Clock Drift Mitigation ---------- */
+/* ---------- mpv-style Proportional A/V-Sync Framedrop Controller ---------- */
+
+static inline void hevc_note_output_frame(ps3_hevc_dec_t *hd, const AVFrame *frame)
+{
+  if (hd->pkts_without_output > 1) {
+    int32_t dropped = hd->pkts_without_output - 1;
+    hd->stat_skip_frame += (uint32_t)dropped;
+    if (hd->attempt_framedrops > dropped)
+      hd->attempt_framedrops -= dropped;
+    else
+      hd->attempt_framedrops = 0;
+  }
+  hd->pkts_without_output = 0;
+
+  if (hd->key_seek_active && frame != NULL &&
+      (frame->pict_type == AV_PICTURE_TYPE_I || (frame->flags & AV_FRAME_FLAG_KEY))) {
+    hd->key_seek_active    = 0;
+    hd->key_seek_pkts      = 0;
+    hd->attempt_framedrops = 0;
+    hd->key_cooldown       = 400;
+  }
+}
 
 static void hevc_apply_drift_policy(ps3_hevc_dec_t *hd, AVCodecContext *ctx,
                                     const media_pipe_t *mp, const media_buf_t *mb)
 {
-  if (mb->mb_skip) {
-    ctx->skip_loop_filter = AVDISCARD_NONREF;
-    ctx->skip_frame       = AVDISCARD_NONREF;
-    hd->stat_skip_lpf++;
-    hd->stat_skip_frame++;
+  /* Always keep SPU async deblocking + SAO enabled so P/B-ref frames never
+   * accumulate blocky artifacts; skipping happens cleanly at NAL/slice level. */
+  ctx->skip_loop_filter = AVDISCARD_DEFAULT;
+
+  if (hd->stat_warmup_frames < 15) {
+    hd->attempt_framedrops  = 0;
+    hd->pkts_without_output = 0;
+    hd->key_seek_active     = 0;
+    hd->key_seek_pkts       = 0;
+    hd->key_cooldown        = 0;
+    ctx->skip_frame         = AVDISCARD_DEFAULT;
     return;
   }
 
-  enum AVDiscard lpf_mode   = AVDISCARD_DEFAULT;
-  enum AVDiscard frame_mode = AVDISCARD_DEFAULT;
+  if (hd->key_cooldown > 0)
+    hd->key_cooldown--;
 
-  if (mp != NULL && hd->last_delivered_pts != PTS_UNSET &&
-      hd->last_delivered_epoch == mb->mb_epoch &&
-      hd->stat_warmup_frames >= 15) {
+  /* Frame duration (clamped 10..100ms, fallback to framerate or 30fps) */
+  int64_t frame_dur_us = hd->last_frame_dur_us;
+  if (frame_dur_us < 10000 || frame_dur_us > 100000) {
+    if (ctx->framerate.num > 0 && ctx->framerate.den > 0)
+      frame_dur_us = 1000000LL * ctx->framerate.den / ctx->framerate.num;
+    if (frame_dur_us < 10000 || frame_dur_us > 100000)
+      frame_dur_us = 33333;
+  }
+
+  /* Prefer stashed pending frame PTS so drift isn't 1-frame stale */
+  int64_t ref_vpts  = hd->last_delivered_pts;
+  int     ref_epoch = hd->last_delivered_epoch;
+  if (hd->pending_valid && hd->pending_mbm.mbm_pts != PTS_UNSET &&
+      hd->pending_mbm.mbm_pts != AV_NOPTS_VALUE) {
+    ref_vpts  = hd->pending_mbm.mbm_pts;
+    ref_epoch = hd->pending_mbm.mbm_epoch;
+  }
+
+  int64_t drift = 0;
+  int     have_drift = 0;
+  if (mp != NULL && ref_vpts != PTS_UNSET && ref_epoch == mb->mb_epoch) {
     hts_mutex_lock((hts_mutex_t *)&mp->mp_clock_mutex);
     int64_t aclock        = mp->mp_audio_clock;
     int64_t aclock_avtime = mp->mp_audio_clock_avtime;
@@ -1101,28 +1157,67 @@ static void hevc_apply_drift_policy(ps3_hevc_dec_t *hd, AVCodecContext *ctx,
     int     hold_gate     = mp->mp_hold_gate;
     hts_mutex_unlock((hts_mutex_t *)&mp->mp_clock_mutex);
 
-    if (aclock != PTS_UNSET && aclock_avtime > 0 && epoch == hd->last_delivered_epoch) {
+    if (aclock != PTS_UNSET && aclock_avtime > 0 && epoch == ref_epoch) {
       int64_t cur_avtime = (hold_gate && hold_start > 0) ? hold_start : arch_get_ts();
       int64_t est_aclock = aclock + (cur_avtime - aclock_avtime) + avdelta;
-      int64_t drift      = est_aclock - hd->last_delivered_pts;
+      drift              = est_aclock - ref_vpts;
       hd->last_drift_ms  = (int32_t)(drift / 1000);
+      have_drift         = 1;
 
-      if (drift > 500000) {
-        /* Keep deblocking + SAO always enabled: SPU filter runs async (0ms PPU cost),
-         * while disabling LPF on P/B-ref frames creates persistent blocky artifacts. */
-        frame_mode = AVDISCARD_NONREF;
-        hd->stat_skip_frame++;
-      } else if (drift > 250000) {
-        if ((hd->drift_seq++ & 1u) != 0) {
-          frame_mode = AVDISCARD_NONREF;
-          hd->stat_skip_frame++;
-        }
+      /* Tier 1 (mpv-style proportional drop budget with PS3 jitter hysteresis):
+       * deadzone = 15ms; engage above 1 frame + 15ms; clear at <= 15ms. */
+      const int64_t deadzone_us = 15000;
+      const int64_t start_us    = frame_dur_us + deadzone_us;
+      if (drift > start_us) {
+        int32_t need = (int32_t)((drift - deadzone_us) / frame_dur_us);
+        if (need < 1)
+          need = 1;
+        else if (need > 100)
+          need = 100;
+        if (need > hd->attempt_framedrops)
+          hd->attempt_framedrops = need;
+      } else if (drift <= deadzone_us) {
+        hd->attempt_framedrops  = 0;
+        hd->pkts_without_output = 0;
+        hd->key_seek_active     = 0;
+        hd->key_seek_pkts       = 0;
       }
     }
   }
 
-  ctx->skip_loop_filter = lpf_mode;
-  ctx->skip_frame       = frame_mode;
+  /* Honor Movian's own late-packet hint (vd_hold) without touching LPF */
+  if (mb->mb_skip && hd->attempt_framedrops < 1)
+    hd->attempt_framedrops = 1;
+
+  /* Tier 2 (severe lag recovery, e.g. 60fps where AVDISCARD_NONREF is saturated):
+   * Skip cleanly to the next IRAP keyframe via AVDISCARD_NONKEY, with a higher
+   * threshold (1.5s) and long cooldown (400 pkts) so 30fps streams stay in smooth
+   * Tier 1 and never chain-jump across GOPs. */
+  if (!hd->key_seek_active && have_drift && drift > 1500000 &&
+      hd->key_cooldown == 0 && hd->attempt_framedrops >= 16) {
+    hd->key_seek_active = 1;
+    hd->key_seek_pkts   = 0;
+    hd->stat_key_jumps++;
+  }
+
+  if (hd->key_seek_active) {
+    hd->key_seek_pkts++;
+    if (hd->key_seek_pkts > 120) {
+      hd->key_seek_active = 0;
+      hd->key_seek_pkts   = 0;
+      hd->key_cooldown    = 400;
+      ctx->skip_frame     = AVDISCARD_NONREF;
+      hd->pkts_without_output++;
+    } else {
+      ctx->skip_frame = AVDISCARD_NONKEY;
+      hd->pkts_without_output++;
+    }
+  } else if (hd->attempt_framedrops > 0) {
+    ctx->skip_frame = AVDISCARD_NONREF;
+    hd->pkts_without_output++;
+  } else {
+    ctx->skip_frame = AVDISCARD_DEFAULT;
+  }
 }
 
 /* ---------- Codec Ops (Movian media_codec_t) ---------- */
@@ -1134,11 +1229,20 @@ static void ps3_hevc_flush(media_codec_t *mc, video_decoder_t *vd)
   ps3_hevc_wait_async(hd);
   ps3_hevc_flush_pending(hd, 0);
   if (hd != NULL) {
-    hd->last_delivered_pts = PTS_UNSET;
-    hd->stat_warmup_frames = 0;
+    hd->last_delivered_pts  = PTS_UNSET;
+    hd->stat_warmup_frames  = 0;
+    hd->attempt_framedrops  = 0;
+    hd->pkts_without_output = 0;
+    hd->key_seek_active     = 0;
+    hd->key_seek_pkts       = 0;
+    hd->key_cooldown        = 0;
+    hd->last_drift_ms       = 0;
   }
-  if (mc->ctx != NULL)
+  if (mc->ctx != NULL) {
+    mc->ctx->skip_frame       = AVDISCARD_DEFAULT;
+    mc->ctx->skip_loop_filter = AVDISCARD_DEFAULT;
     avcodec_flush_buffers(mc->ctx);
+  }
 }
 
 static void ps3_hevc_close(media_codec_t *mc)
@@ -1278,6 +1382,7 @@ static void ps3_hevc_decode(media_codec_t *mc, video_decoder_t *vd,
         hd->win_dec_max_us = dt;
       hd->total_frames++;
       hd->win_frames++;
+      hevc_note_output_frame(hd, hd->frame);
       ps3_hevc_deliver_or_stash(hd, vd, ctx, hd->frame, mc);
       av_frame_unref(hd->frame);
       hevc_log_perf(hd, 0);
@@ -1305,6 +1410,7 @@ static void ps3_hevc_decode(media_codec_t *mc, video_decoder_t *vd,
       hd->win_dec_max_us = dt;
     hd->total_frames++;
     hd->win_frames++;
+    hevc_note_output_frame(hd, hd->frame);
     ps3_hevc_deliver_or_stash(hd, vd, ctx, hd->frame, mc);
     av_frame_unref(hd->frame);
     hevc_log_perf(hd, 0);

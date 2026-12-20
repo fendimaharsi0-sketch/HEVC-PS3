@@ -499,7 +499,33 @@ static void load_sao_tile(const hevc_spu_job_t *j, int c_idx, int rx, int ry,
     memcpy(dst_row, ls_hb_bot + (row_x_off << pshift), (size_t)hb_bytes);
   }
 
-  /* Interior rows [0..h-1] + right neighbor pixel (16-deep async DMA pipeline) */
+  /* Interior rows [0..h-1] + right neighbor pixel */
+  if (((plane_ea | (uint32_t)stride | ((uint32_t)x_p << pshift)) & 15u) == 0u) {
+    /* Aligned direct DMA into padded LS rows: skip scratch copy entirely.
+     * Row slot has 144 bytes after the 16-byte left pad, so rounding the
+     * 128/130-byte row up to 16 bytes stays inside the slot. */
+    const uint32_t dma_len = ((uint32_t)fetch_len + 15u) & ~15u;
+    uint32_t active_mask = 0;
+    for (int y = 0; y < h; y++) {
+      uint32_t tag = (uint32_t)(1 + (y & 15));
+      if (y >= 16)
+        spu_dma_wait(tag);
+      uint64_t row_ea = plane_ea + (int64_t)(y_p + y) * stride + ((uint64_t)fetch_x << pshift);
+      uint8_t *drow   = hevc_spu_sao_src + (y + 1) * SAO_LS_STRIDE + 16;
+      spu_dma_get_async(drow, row_ea, dma_len, tag);
+      active_mask |= (1u << tag);
+      if (rx_has_left) {
+        if (pshift)
+          ((uint16_t *)drow)[-1] = (uint16_t)ls_left_col[y];
+        else
+          drow[-1] = (uint8_t)ls_left_col[y];
+      }
+    }
+    spu_dma_wait_mask(active_mask);
+    return;
+  }
+
+  /* Unaligned fallback (16-deep async DMA pipeline) */
   const int pipe_slots    = 16; /* 16 * 256 = 4096 <= sizeof(ls_row_dma) */
   uint8_t *ptrs[16];
   const int prefetch = h < pipe_slots ? h : pipe_slots;
@@ -669,10 +695,10 @@ void __attribute__((optimize("O2"))) hevc_spu_sao_rows(const hevc_spu_job_t *j)
         if ((type == HEVC_SAO_BAND || type == HEVC_SAO_EDGE) && non_zero_sao) {
           load_sao_tile(j, c_idx, rx, ry, x_p, y_p, w, h, width_p, type == HEVC_SAO_EDGE);
 
-          int16_t next_left_col[SAO_LS_ROWS];
+          /* ls_left_col is no longer read for this tile after load; store directly */
           if (next_needs_left) {
             for (int y = 0; y < h; y++)
-              next_left_col[y] = (int16_t)get_sao_pix(hevc_spu_sao_src, SAO_LS_STRIDE, pshift, w - 1, y);
+              ls_left_col[y] = (int16_t)get_sao_pix(hevc_spu_sao_src, SAO_LS_STRIDE, pshift, w - 1, y);
           }
 
           if (store_mask != 0u) {
@@ -691,11 +717,6 @@ void __attribute__((optimize("O2"))) hevc_spu_sao_rows(const hevc_spu_job_t *j)
           }
 
           store_sao_tile(j, c_idx, x_p, y_p, w, h, &store_mask);
-
-          if (next_needs_left) {
-            for (int y = 0; y < h; y++)
-              ls_left_col[y] = next_left_col[y];
-          }
         } else if (next_needs_left) {
           const uint64_t plane_ea = j->data_ea[c_idx];
           const int32_t stride    = j->linesize[c_idx];
