@@ -684,7 +684,6 @@ SPU_STRIP    := $(PS3DEV)/spu/bin/spu-strip
 SPU_HEVC_SRCS := src/arch/ps3/spu_hevc/main.c \
                  src/arch/ps3/spu_hevc/hevc_spu_deblock.c \
                  src/arch/ps3/spu_hevc/hevc_spu_sao.c \
-                 src/arch/ps3/spu_hevc/hevc_spu_pack.c \
                  src/arch/ps3/spu_hevc/hevc_spu_recon.c
 SPU_HEVC_HDRS := src/arch/ps3/spu_hevc/hevc_spu_job.h \
                  src/arch/ps3/spu_hevc/spu_dma.h

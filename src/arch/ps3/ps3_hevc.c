@@ -49,7 +49,7 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r47 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r50 (" __DATE__ " " __TIME__ ")"
 
 /* Registration hooks inside ext/ffmpeg/libavcodec/hevc/hevcdec.c */
 extern void ff_ps3_hevc_attach(AVCodecContext *avctx,
@@ -140,6 +140,7 @@ typedef struct ps3_hevc_dec {
   uint64_t             win_dlv_us;
   uint64_t             win_spu_prof[7];
   uint64_t             win_ent_prof[6];
+  uint64_t             last_flt_prof[3];
   uint32_t             total_frames;
   uint32_t             win_frames;
   uint32_t             stat_warmup_frames;
@@ -841,6 +842,14 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
   uint32_t ent_x10 = (uint32_t)((hd->win_spu_ent_us / hd->win_frames) / 100ULL);
   uint32_t rec_x10 = (uint32_t)((hd->win_spu_rec_us / hd->win_frames) / 100ULL);
   uint32_t flt_x10 = (uint32_t)((hd->win_spu_flt_us / hd->win_frames) / 100ULL);
+  uint64_t cur_flt_prof[3] = { 0, 0, 0 };
+  ps3_hevc_spu_get_filter_prof(hd->spu, cur_flt_prof);
+  uint32_t db_x10  = (uint32_t)(((cur_flt_prof[0] - hd->last_flt_prof[0]) / hd->win_frames) / 100ULL);
+  uint32_t hb_x10  = (uint32_t)(((cur_flt_prof[1] - hd->last_flt_prof[1]) / hd->win_frames) / 100ULL);
+  uint32_t sao_x10 = (uint32_t)(((cur_flt_prof[2] - hd->last_flt_prof[2]) / hd->win_frames) / 100ULL);
+  hd->last_flt_prof[0] = cur_flt_prof[0];
+  hd->last_flt_prof[1] = cur_flt_prof[1];
+  hd->last_flt_prof[2] = cur_flt_prof[2];
   uint32_t pck_x10  = (uint32_t)((hd->win_spu_pack_us / hd->win_frames) / 100ULL);
   uint32_t sw_x10   = (uint32_t)((hd->win_spu_wait_us / hd->win_frames) / 100ULL);
   uint32_t dlv_x10  = (uint32_t)((hd->win_dlv_us / hd->win_frames) / 100ULL);
@@ -890,14 +899,17 @@ static void hevc_log_perf(ps3_hevc_dec_t *hd, int force)
   uint32_t sp_ctus  = (uint32_t)(hd->win_spu_prof[6] / hd->win_frames);
 
   TRACE(TRACE_INFO, "PS3_HEVC",
-        "[SPU_PROF] spe0: tot=%u.%u wait_top=%u.%u mc=%u.%u intra=%u.%u tu=%u.%u putl=%u.%u ctus=%u",
+        "[SPU_PROF] spe0: tot=%u.%u wait_top=%u.%u mc=%u.%u intra=%u.%u tu=%u.%u putl=%u.%u ctus=%u flt=(db=%u.%u,hb=%u.%u,sao=%u.%u)",
         sp_tot / 10u, sp_tot % 10u,
         sp_wtop / 10u, sp_wtop % 10u,
         sp_mc / 10u, sp_mc % 10u,
         sp_intra / 10u, sp_intra % 10u,
         sp_tu / 10u, sp_tu % 10u,
         sp_putl / 10u, sp_putl % 10u,
-        sp_ctus);
+        sp_ctus,
+        db_x10 / 10u, db_x10 % 10u,
+        hb_x10 / 10u, hb_x10 % 10u,
+        sao_x10 / 10u, sao_x10 % 10u);
 
   uint32_t ep_tot   = (uint32_t)((hd->win_ent_prof[0] / hd->win_frames) / tb_per_x10);
   uint32_t ep_resid = (uint32_t)((hd->win_ent_prof[1] / hd->win_frames) / tb_per_x10);

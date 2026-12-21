@@ -551,6 +551,180 @@ static void __attribute__((noinline)) filter_luma_edge_4(uint8_t *pix, int xstri
   }
 }
 
+#ifdef __SPU__
+static inline vec_short8 db_clip_s16(vec_short8 v, vec_short8 lo, vec_short8 hi)
+{
+  v = spu_sel(v, lo, spu_cmpgt(lo, v));
+  v = spu_sel(v, hi, spu_cmpgt(v, hi));
+  return v;
+}
+
+static inline vec_short8 db_abs_s16(vec_short8 v)
+{
+  vec_short8 z = spu_splats((int16_t)0);
+  return spu_sel(spu_sub(z, v), v, spu_cmpgt(v, z));
+}
+
+/* 8-lane 10-bit vec_short8 horizontal luma filter (both 4-px halves in parallel,
+ * zero unpack/pack shuffles, bit-exact with filter_luma_edge_4 for bd_shift==2). */
+static void __attribute__((noinline)) filter_luma_h8_u16(uint8_t *pix, int ystride_b,
+                                                       int max_pix, int beta_8,
+                                                       const int tc_8[2],
+                                                       const uint8_t no_p[2],
+                                                       const uint8_t no_q[2])
+{
+  const int tc0 = tc_8[0] << 2;
+  const int tc1 = tc_8[1] << 2;
+  if (tc0 <= 0 && tc1 <= 0)
+    return;
+
+  const int beta   = beta_8 << 2;
+  const int beta_3 = beta >> 3;
+  const int beta_2 = beta >> 2;
+  const int b_weak = (beta + (beta >> 1)) >> 3;
+  const int str16  = ystride_b >> 1;
+  uint16_t *p = (uint16_t *)(void *)pix;
+
+  const vec_short8 vp2 = *(const vec_short8 *)(const void *)(p - 3 * str16);
+  const vec_short8 vp1 = *(const vec_short8 *)(const void *)(p - 2 * str16);
+  const vec_short8 vp0 = *(const vec_short8 *)(const void *)(p -     str16);
+  const vec_short8 vq0 = *(const vec_short8 *)(const void *)(p);
+  const vec_short8 vq1 = *(const vec_short8 *)(const void *)(p +     str16);
+  const vec_short8 vq2 = *(const vec_short8 *)(const void *)(p + 2 * str16);
+
+  const vec_short8 vdp = db_abs_s16(spu_sub(spu_add(vp2, vp0), spu_sl(vp1, 1)));
+  const vec_short8 vdq = db_abs_s16(spu_sub(spu_add(vq2, vq0), spu_sl(vq1, 1)));
+
+  const int dp0 = spu_extract(vdp, 0), dp3 = spu_extract(vdp, 3);
+  const int dq0 = spu_extract(vdq, 0), dq3 = spu_extract(vdq, 3);
+  const int dp4 = spu_extract(vdp, 4), dp7 = spu_extract(vdp, 7);
+  const int dq4 = spu_extract(vdq, 4), dq7 = spu_extract(vdq, 7);
+  const int d0_L = dp0 + dq0, d3_L = dp3 + dq3;
+  const int d0_R = dp4 + dq4, d3_R = dp7 + dq7;
+  const int act_L = (tc0 > 0) && (d0_L + d3_L < beta);
+  const int act_R = (tc1 > 0) && (d0_R + d3_R < beta);
+  if (!act_L && !act_R)
+    return;
+
+  const vec_short8 vp3 = *(const vec_short8 *)(const void *)(p - 4 * str16);
+  const vec_short8 vq3 = *(const vec_short8 *)(const void *)(p + 3 * str16);
+  const vec_short8 v30 = spu_add(db_abs_s16(spu_sub(vp3, vp0)), db_abs_s16(spu_sub(vq3, vq0)));
+  const vec_short8 v00 = db_abs_s16(spu_sub(vp0, vq0));
+
+  const int tc25_L = (tc0 * 5 + 1) >> 1;
+  const int tc25_R = (tc1 * 5 + 1) >> 1;
+  const int str_L = act_L && (d0_L << 1) < beta_2 && (d3_L << 1) < beta_2 &&
+                    spu_extract(v30, 0) < beta_3 && spu_extract(v30, 3) < beta_3 &&
+                    spu_extract(v00, 0) < tc25_L && spu_extract(v00, 3) < tc25_L;
+  const int str_R = act_R && (d0_R << 1) < beta_2 && (d3_R << 1) < beta_2 &&
+                    spu_extract(v30, 4) < beta_3 && spu_extract(v30, 7) < beta_3 &&
+                    spu_extract(v00, 4) < tc25_R && spu_extract(v00, 7) < tc25_R;
+
+  const vec_short8 v_zero = spu_splats((int16_t)0);
+  const vec_short8 v_max  = spu_splats((int16_t)max_pix);
+  const vec_short8 v1     = spu_splats((int16_t)1);
+  const vec_short8 v2     = spu_splats((int16_t)2);
+  const vec_short8 v4     = spu_splats((int16_t)4);
+  const vec_short8 v8     = spu_splats((int16_t)8);
+  const vec_short8 vtc    = (vec_short8){ (int16_t)tc0, (int16_t)tc0, (int16_t)tc0, (int16_t)tc0,
+                                          (int16_t)tc1, (int16_t)tc1, (int16_t)tc1, (int16_t)tc1 };
+  const vec_short8 vntc   = spu_sub(v_zero, vtc);
+  const uint16_t m_aL = act_L ? 0xFFFFu : 0u;
+  const uint16_t m_aR = act_R ? 0xFFFFu : 0u;
+  const uint16_t m_sL = str_L ? 0xFFFFu : 0u;
+  const uint16_t m_sR = str_R ? 0xFFFFu : 0u;
+  const vec_ushort8 v_act = (vec_ushort8){ m_aL, m_aL, m_aL, m_aL, m_aR, m_aR, m_aR, m_aR };
+  const vec_ushort8 v_str = (vec_ushort8){ m_sL, m_sL, m_sL, m_sL, m_sR, m_sR, m_sR, m_sR };
+
+  vec_short8 out_p2 = vp2, out_p1 = vp1, out_p0 = vp0;
+  vec_short8 out_q0 = vq0, out_q1 = vq1, out_q2 = vq2;
+
+  if (str_L || str_R) {
+    const vec_short8 vtc2  = spu_sl(vtc, 1);
+    const vec_short8 vntc2 = spu_sub(v_zero, vtc2);
+
+    vec_short8 t0p = spu_add(spu_add(vp2, spu_sl(spu_add(spu_add(vp1, vp0), vq0), 1)), spu_add(vq1, v4));
+    vec_short8 sp0 = spu_add(vp0, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t0p, -3), vp0), vntc2, vtc2));
+    vec_short8 t1p = spu_add(spu_add(spu_add(vp2, vp1), spu_add(vp0, vq0)), v2);
+    vec_short8 sp1 = spu_add(vp1, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t1p, -2), vp1), vntc2, vtc2));
+    vec_short8 t2p = spu_add(spu_add(spu_sl(vp3, 1), spu_add(spu_sl(vp2, 1), vp2)),
+                             spu_add(spu_add(vp1, vp0), spu_add(vq0, v4)));
+    vec_short8 sp2 = spu_add(vp2, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t2p, -3), vp2), vntc, vtc));
+
+    vec_short8 t0q = spu_add(spu_add(vq2, spu_sl(spu_add(spu_add(vq1, vq0), vp0), 1)), spu_add(vp1, v4));
+    vec_short8 sq0 = spu_add(vq0, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t0q, -3), vq0), vntc2, vtc2));
+    vec_short8 t1q = spu_add(spu_add(spu_add(vp0, vq0), spu_add(vq1, vq2)), v2);
+    vec_short8 sq1 = spu_add(vq1, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t1q, -2), vq1), vntc2, vtc2));
+    vec_short8 t2q = spu_add(spu_add(spu_sl(vq3, 1), spu_add(spu_sl(vq2, 1), vq2)),
+                             spu_add(spu_add(vq1, vq0), spu_add(vp0, v4)));
+    vec_short8 sq2 = spu_add(vq2, db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)t2q, -3), vq2), vntc, vtc));
+
+    out_p2 = spu_sel(out_p2, sp2, v_str);
+    out_p1 = spu_sel(out_p1, sp1, v_str);
+    out_p0 = spu_sel(out_p0, sp0, v_str);
+    out_q0 = spu_sel(out_q0, sq0, v_str);
+    out_q1 = spu_sel(out_q1, sq1, v_str);
+    out_q2 = spu_sel(out_q2, sq2, v_str);
+  }
+
+  if ((act_L && !str_L) || (act_R && !str_R)) {
+    const vec_short8 v_b16   = spu_splats((int16_t)16384);
+    const vec_short8 v_b4    = spu_splats((int16_t)1024);
+    const vec_short8 v_b1    = spu_splats((int16_t)8192);
+    const vec_short8 v_dq0   = spu_sub(vq0, vp0);
+    const vec_short8 v_dq1   = spu_sub(vq1, vp1);
+    const vec_short8 v_num   = spu_add(spu_sub(spu_add(spu_sl(v_dq0, 3), v_dq0),
+                                               spu_add(spu_sl(v_dq1, 1), v_dq1)), v8);
+    const vec_short8 v_d0    = spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(v_num, v_b16), -4), v_b4);
+    const vec_short8 v_10tc  = (vec_short8){ (int16_t)(10 * tc0), (int16_t)(10 * tc0), (int16_t)(10 * tc0), (int16_t)(10 * tc0),
+                                             (int16_t)(10 * tc1), (int16_t)(10 * tc1), (int16_t)(10 * tc1), (int16_t)(10 * tc1) };
+    const vec_ushort8 v_wact = spu_andc(spu_and(spu_cmpgt(v_10tc, db_abs_s16(v_d0)), v_act), v_str);
+    const vec_short8 v_delta = spu_and(db_clip_s16(v_d0, vntc, vtc), (vec_short8)v_wact);
+
+    const vec_short8 wp0 = db_clip_s16(spu_add(vp0, v_delta), v_zero, v_max);
+    const vec_short8 wq0 = db_clip_s16(spu_sub(vq0, v_delta), v_zero, v_max);
+    out_p0 = spu_sel(out_p0, wp0, v_wact);
+    out_q0 = spu_sel(out_q0, wq0, v_wact);
+
+    const vec_short8 v_tc2  = (vec_short8)spu_rlmask((vec_ushort8)vtc, -1);
+    const vec_short8 v_ntc2 = spu_sub(v_zero, v_tc2);
+    const uint16_t m_pL = (dp0 + dp3 < b_weak) ? 0xFFFFu : 0u;
+    const uint16_t m_pR = (dp4 + dp7 < b_weak) ? 0xFFFFu : 0u;
+    const uint16_t m_qL = (dq0 + dq3 < b_weak) ? 0xFFFFu : 0u;
+    const uint16_t m_qR = (dq4 + dq7 < b_weak) ? 0xFFFFu : 0u;
+    const vec_ushort8 v_mp  = (vec_ushort8){ m_pL, m_pL, m_pL, m_pL, m_pR, m_pR, m_pR, m_pR };
+    const vec_ushort8 v_mq  = (vec_ushort8){ m_qL, m_qL, m_qL, m_qL, m_qR, m_qR, m_qR, m_qR };
+    const vec_ushort8 v_wp1 = spu_and(v_wact, v_mp);
+    const vec_ushort8 v_wq1 = spu_and(v_wact, v_mq);
+
+    vec_short8 v_tp  = spu_add(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(spu_add(vp2, wp0), v1), -1), vp1), v_delta);
+    vec_short8 v_dp1 = db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(v_tp, v_b16), -1), v_b1), v_ntc2, v_tc2);
+    out_p1 = spu_sel(out_p1, db_clip_s16(spu_add(vp1, v_dp1), v_zero, v_max), v_wp1);
+
+    vec_short8 v_tq  = spu_sub(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(spu_add(vq2, wq0), v1), -1), vq1), v_delta);
+    vec_short8 v_dq  = db_clip_s16(spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(v_tq, v_b16), -1), v_b1), v_ntc2, v_tc2);
+    out_q1 = spu_sel(out_q1, db_clip_s16(spu_add(vq1, v_dq), v_zero, v_max), v_wq1);
+  }
+
+  const uint16_t m_npL = no_p[0] ? 0xFFFFu : 0u;
+  const uint16_t m_npR = no_p[1] ? 0xFFFFu : 0u;
+  const uint16_t m_nqL = no_q[0] ? 0xFFFFu : 0u;
+  const uint16_t m_nqR = no_q[1] ? 0xFFFFu : 0u;
+  if (!no_p[0] || !no_p[1]) {
+    const vec_ushort8 v_np = (vec_ushort8){ m_npL, m_npL, m_npL, m_npL, m_npR, m_npR, m_npR, m_npR };
+    *(vec_short8 *)(void *)(p - 3 * str16) = spu_sel(out_p2, vp2, v_np);
+    *(vec_short8 *)(void *)(p - 2 * str16) = spu_sel(out_p1, vp1, v_np);
+    *(vec_short8 *)(void *)(p -     str16) = spu_sel(out_p0, vp0, v_np);
+  }
+  if (!no_q[0] || !no_q[1]) {
+    const vec_ushort8 v_nq = (vec_ushort8){ m_nqL, m_nqL, m_nqL, m_nqL, m_nqR, m_nqR, m_nqR, m_nqR };
+    *(vec_short8 *)(void *)(p)             = spu_sel(out_q0, vq0, v_nq);
+    *(vec_short8 *)(void *)(p +     str16) = spu_sel(out_q1, vq1, v_nq);
+    *(vec_short8 *)(void *)(p + 2 * str16) = spu_sel(out_q2, vq2, v_nq);
+  }
+}
+#endif
+
 static inline void filter_chroma_edge_4(uint8_t *pix, int xstride, int ystride,
                                         int pshift, int bd_shift, int max_pix,
                                         const int tc_8[2],
@@ -1169,45 +1343,30 @@ static void db_prefetch_fused(const hevc_spu_job_t *j,
   *y_bs_start = ybs;
   *y_qp_start = yqp;
 
-  /* Vertical-edge bs rows (luma + chroma V) into hevc_spu_sao_src */
-  uint32_t mask = 0;
+  /* Issue all V-bs, H-bs, and QP GETs on a single FIFO tag (one barrier total) */
   int n = 0;
   for (int y = ybs; y < y_bot; y += 4) {
     uint64_t ea = j->vertical_bs_ea + (uint64_t)(y >> 2) * j->bs_width;
-    uint32_t tag = (uint32_t)(1 + n);
     vbs[n] = spu_dma_get_unaligned_async(
-        hevc_spu_sao_src + (size_t)n * FUSED_BS_SLOT, ea, j->bs_width, tag);
-    mask |= (1u << tag);
+        hevc_spu_sao_src + (size_t)n * FUSED_BS_SLOT, ea, j->bs_width, 1u);
     n++;
   }
-  spu_dma_wait_mask(mask);
-
-  /* Horizontal-edge bs rows into hevc_spu_sao_dst */
-  mask = 0;
   n = 0;
   for (int y = y0; y < y_end; y += 4) {
     uint64_t ea = j->horizontal_bs_ea + (uint64_t)(y >> 2) * j->bs_width;
-    uint32_t tag = (uint32_t)(1 + n);
     hbs[n] = spu_dma_get_unaligned_async(
-        hevc_spu_sao_dst + FUSED_HBS_OFF + (size_t)n * FUSED_BS_SLOT, ea, j->bs_width, tag);
-    mask |= (1u << tag);
+        hevc_spu_sao_dst + FUSED_HBS_OFF + (size_t)n * FUSED_BS_SLOT, ea, j->bs_width, 1u);
     n++;
   }
-  spu_dma_wait_mask(mask);
-
-  /* qp rows shared by V and H into hevc_spu_sao_dst after the H bs rows */
-  mask = 0;
   n = 0;
   const int ymax = (y_bot > y_end) ? (y_bot - 1) : (y_end - 1);
   for (int y = yqp; y <= ymax; y += 8) {
     uint64_t ea = j->qp_y_tab_ea + (uint64_t)(y >> j->log2_min_cb_size) * j->min_cb_width;
-    uint32_t tag = (uint32_t)(1 + n);
     qps[n] = (const int8_t *)spu_dma_get_unaligned_async(
-        hevc_spu_sao_dst + FUSED_QP_OFF + (size_t)n * FUSED_QP_SLOT, ea, j->min_cb_width, tag);
-    mask |= (1u << tag);
+        hevc_spu_sao_dst + FUSED_QP_OFF + (size_t)n * FUSED_QP_SLOT, ea, j->min_cb_width, 1u);
     n++;
   }
-  spu_dma_wait_mask(mask);
+  spu_dma_wait(1u);
 }
 
 void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j)
@@ -1259,13 +1418,33 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j
     for (int xb = 0; xb < width; xb += CHUNK_W) {
       const int cw = (xb + CHUNK_W <= width) ? CHUNK_W : (width - xb);
       const int more = (xb + cw < width);
-      const int fetch_w = more ? (cw + 16) : cw;
-      const int store_w = more ? (cw + 8) : cw;
+      const int x_start = (xb == 0) ? 8 : (xb + 8);
+      const int x_end = more ? (xb + cw) : (((width - 1) >> 3) << 3);
+
+      int any_lv = 0, any_lh = 0;
+      for (int y = y_top; y < y_bot && !any_lv; y += 4) {
+        const uint8_t *bs_p = vbs[(y - y_bs_start) >> 2];
+        for (int x = x_start; x <= x_end; x += 8) {
+          if (bs_p[x >> 2]) { any_lv = 1; break; }
+        }
+      }
+      for (int y = y0; y < y_end && !any_lh; y += 8) {
+        if (y == 0)
+          continue;
+        const uint8_t *bs_p = hbs[(y - y0) >> 2];
+        for (int x = xb; x < xb + cw; x += 8) {
+          if (bs_p[x >> 2] | bs_p[(x + 4) >> 2]) { any_lh = 1; break; }
+        }
+      }
+      if (!any_lv && !any_lh)
+        continue;
+
+      const int fetch_w = (more && any_lv) ? (cw + 16) : cw;
+      const int store_w = (more && any_lv) ? (cw + 8) : cw;
       fetch_stripe(j->data_ea[0], j->linesize[0], pshift, xb, y_top, fetch_w, rows, 0);
 
       /* Vertical edges on every row of the stripe (4-row groups) */
-      const int x_start = (xb == 0) ? 8 : (xb + 8);
-      const int x_end = more ? (xb + cw) : (((width - 1) >> 3) << 3);
+      if (any_lv)
       for (int y = y_top; y < y_bot; y += 4) {
         const uint8_t *bs_p = vbs[(y - y_bs_start) >> 2];
         const int8_t  *qp_p = qps[(y - y_qp_start) >> 3];
@@ -1295,6 +1474,7 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j
       }
 
       /* Horizontal edges of the CTB row (8-column groups) */
+      if (any_lh)
       for (int y = y0; y < y_end; y += 8) {
         if (y == 0)
           continue;
@@ -1329,6 +1509,11 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j
             no_q[1] = pcm_at(j, ls_pcm_curr, x + 4);
           }
           uint8_t *pix = ls_pix + ry * ls_stride + ((x - xb) << pshift);
+#ifdef __SPU__
+          if (pshift == 1 && bd_shift == 2 && (((uintptr_t)pix & 15u) == 0u))
+            filter_luma_h8_u16(pix, ls_stride, max_pix, beta, tc, no_p, no_q);
+          else
+#endif
           filter_luma_edge_4(pix, ls_stride, px_sz, pshift, bd_shift, max_pix, beta, tc, no_p, no_q);
         }
       }
@@ -1343,17 +1528,37 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j
       const int cy_bot = (y_end < height) ? (cy_end - 4) : cy_end;
       const int ch_rows = cy_bot - cy_top;
       if (ch_rows > 0) {
-        for (int chroma = 1; chroma <= 2; chroma++) {
-          for (int xb = 0; xb < cw_tot; xb += CHUNK_W) {
-            const int cw = (xb + CHUNK_W <= cw_tot) ? CHUNK_W : (cw_tot - xb);
-            const int more = (xb + cw < cw_tot);
-            const int fetch_w = more ? (cw + 16) : cw;
-            const int store_w = more ? (cw + 8) : cw;
+        for (int xb = 0; xb < cw_tot; xb += CHUNK_W) {
+          const int cw = (xb + CHUNK_W <= cw_tot) ? CHUNK_W : (cw_tot - xb);
+          const int more = (xb + cw < cw_tot);
+          const int xc_start = (xb == 0) ? 8 : (xb + 8);
+          const int xc_end = more ? (xb + cw) : (((cw_tot - 1) >> 3) << 3);
+
+          int any_cv = 0, any_ch = 0;
+          for (int c = cy_top; c < cy_bot && !any_cv; c += 4) {
+            const uint8_t *bs_p = vbs[((c << 1) - y_bs_start) >> 2];
+            for (int xc = xc_start; xc <= xc_end; xc += 8) {
+              if (bs_p[xc >> 1] == 2) { any_cv = 1; break; }
+            }
+          }
+          for (int y = y0; y < y_end && !any_ch; y += 16) {
+            if (y == 0)
+              continue;
+            const uint8_t *bs_p = hbs[(y - y0) >> 2];
+            for (int lx = xb << 1; lx < (xb + cw) << 1; lx += 16) {
+              if (bs_p[lx >> 2] == 2 || bs_p[(lx + 8) >> 2] == 2) { any_ch = 1; break; }
+            }
+          }
+          if (!any_cv && !any_ch)
+            continue;
+
+          const int fetch_w = (more && any_cv) ? (cw + 16) : cw;
+          const int store_w = (more && any_cv) ? (cw + 8) : cw;
+          for (int chroma = 1; chroma <= 2; chroma++) {
             fetch_stripe(j->data_ea[chroma], j->linesize[chroma], pshift, xb, cy_top, fetch_w, ch_rows, 0);
 
             /* Chroma vertical edges: 4-row chroma groups, edges at chroma x multiples of 8 */
-            const int xc_start = (xb == 0) ? 8 : (xb + 8);
-            const int xc_end = more ? (xb + cw) : (((cw_tot - 1) >> 3) << 3);
+            if (any_cv)
             for (int c = cy_top; c < cy_bot; c += 4) {
               const int ly = c << 1;
               const uint8_t *bs_p = vbs[(ly - y_bs_start) >> 2];
@@ -1383,6 +1588,7 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j
             }
 
             /* Chroma horizontal edges: luma y multiples of 16, y < y_end */
+            if (any_ch)
             for (int y = y0; y < y_end; y += 16) {
               if (y == 0)
                 continue;
