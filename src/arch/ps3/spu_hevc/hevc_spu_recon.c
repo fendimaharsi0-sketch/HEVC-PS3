@@ -1764,7 +1764,7 @@ static void __attribute__((optimize("O3"))) mc_plane_finish(uint8_t *ctb_dst, in
   }
 }
 
-static void spu_mc_cu(uint8_t *ctb_y, uint8_t *ctb_cb, uint8_t *ctb_cr,
+static void __attribute__((optimize("O3"))) spu_mc_cu(uint8_t *ctb_y, uint8_t *ctb_cb, uint8_t *ctb_cr,
                       int ctb_sz, int ctb_c_sz,
                       const hevc_spu_recon_hdr_t *hdr, const hevc_spu_job_t *job,
                       int w_y, int h_y, int w_c, int h_c,
@@ -1815,7 +1815,7 @@ static inline vec_short8 spu_clip_pack_i16(vec_int4 hi, vec_int4 lo)
   return spu_shuffle((vec_short8)hi, (vec_short8)lo, pack_pat);
 }
 
-static void spu_tr4x4_dst(int16_t *coeffs, int bd)
+static void __attribute__((optimize("O3"))) spu_tr4x4_dst(int16_t *coeffs, int bd)
 {
   static const vec_uchar16 sh_interleave = {
     0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
@@ -2080,7 +2080,7 @@ static void __attribute__((optimize("O3"))) spu_idct_cols8(int16_t *p, int H, co
   }
 }
 
-static void spu_tr4x4_idct(int16_t *coeffs, int bd)
+static void __attribute__((optimize("O3"))) spu_tr4x4_idct(int16_t *coeffs, int bd)
 {
   static const vec_uchar16 sh_interleave = {
     0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
@@ -2430,7 +2430,7 @@ static inline int32_t intra_read_nb(const uint8_t *ctb_dst, int stride_px, int b
   }
 }
 
-static void spu_exec_intra(uint8_t *ctb_dst, int stride_px, int bd,
+static void __attribute__((optimize("O3"))) spu_exec_intra(uint8_t *ctb_dst, int stride_px, int bd,
                            const uint8_t *top_row, const uint8_t *left_col,
                            const hevc_spu_recon_hdr_t *hdr,
                            const hevc_rec_intra_t *rec)

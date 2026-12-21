@@ -559,9 +559,9 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
       __asm__ volatile("dcbf 0,%0" :: "r"((uint8_t *)pool->filter_ctr_buf + 256) : "memory");
       ctr_s_ready = 1;
       uint64_t ctr_v_ea = ptr_to_ea(pool->filter_ctr_buf);
-      uint64_t ctr_h_ea = ptr_to_ea((uint8_t *)pool->filter_ctr_buf + 128);
 
-      if (d->log2_ctb_size <= 6u && d->bs_width <= 480u && d->min_cb_width <= 240u &&
+      /* r53: FFmpeg sets bs_width = (width >> 2) + 1 (481 for 1920px). */
+      if (d->log2_ctb_size <= 6u && d->bs_width <= 481u && d->min_cb_width <= 240u &&
           d->log2_min_cb_size >= 3u) {
         /* Fused vertical+horizontal deblocking: one pass, one barrier */
         int64_t db_t0 = arch_get_ts();
@@ -574,30 +574,6 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
           j->ctb_y_end   = ((uint32_t)(i + 1) * d->ctb_height) / (uint32_t)n_spes;
           j->pad[2]      = (uint32_t)(ctr_v_ea & 0xFFFFFFFFULL);
           j->pad[3]      = (uint32_t)(ctr_v_ea >> 32);
-        }
-        dispatch_and_wait(pool, n_spes);
-        pool->flt_db_us += (uint64_t)(arch_get_ts() - db_t0);
-      } else {
-        int64_t db_t0 = arch_get_ts();
-        uint32_t seq_v = ++pool->seq;
-        for (int i = 0; i < n_spes; i++) {
-          hevc_spu_job_t *j = &pool->jobs[i];
-          fill_common_job(j, d, seq_v, HEVC_SPU_CMD_DEBLOCK_V);
-          j->deblock_ea  = db_ea;
-          j->ctb_y_start = ((uint32_t)i * d->ctb_height) / (uint32_t)n_spes;
-          j->ctb_y_end   = ((uint32_t)(i + 1) * d->ctb_height) / (uint32_t)n_spes;
-          j->pad[2]      = (uint32_t)(ctr_v_ea & 0xFFFFFFFFULL);
-          j->pad[3]      = (uint32_t)(ctr_v_ea >> 32);
-        }
-        dispatch_and_wait(pool, n_spes);
-
-        uint32_t seq_h = ++pool->seq;
-        for (int i = 0; i < n_spes; i++) {
-          hevc_spu_job_t *j = &pool->jobs[i];
-          j->seq = seq_h;
-          j->cmd = HEVC_SPU_CMD_DEBLOCK_H;
-          j->pad[2] = (uint32_t)(ctr_h_ea & 0xFFFFFFFFULL);
-          j->pad[3] = (uint32_t)(ctr_h_ea >> 32);
         }
         dispatch_and_wait(pool, n_spes);
         pool->flt_db_us += (uint64_t)(arch_get_ts() - db_t0);

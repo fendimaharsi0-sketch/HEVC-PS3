@@ -65,9 +65,10 @@ extern uint8_t hevc_spu_sao_dst[];
 #define ls_bs1      (hevc_spu_sao_src + 1088)
 #define ls_qp_prev  ((int8_t *)(hevc_spu_sao_src + 2176))
 #define ls_qp_curr  ((int8_t *)(hevc_spu_sao_src + 3264))
-#define ls_pcm_prev (hevc_spu_sao_src + 8704)
-#define ls_pcm_curr (hevc_spu_sao_src + 9792)
+#define ls_pcm_prev (hevc_spu_ls_dma + 2048)
+#define ls_pcm_curr (hevc_spu_ls_dma + 3136)
 
+#if 0
 static inline int db_cache_fits(const hevc_spu_job_t *j)
 {
   return (j->log2_ctb_size <= 6u) &&
@@ -128,6 +129,7 @@ static void db_prefetch_row_meta(const hevc_spu_job_t *j, uint64_t bs_ea,
   }
   spu_dma_wait_mask(tag_mask);
 }
+#endif
 
 static inline int clip_i32(int v, int lo, int hi)
 {
@@ -288,7 +290,7 @@ static inline void db_store_row6_u16(uint16_t *pm4, vec_short8 row, int write_p,
 }
 
 /* Branchless 4-lane SPU SIMD luma filter (strong + weak, zero array boxing) */
-static void __attribute__((noinline)) filter_luma_edge_4(uint8_t *pix, int xstride, int ystride,
+static void __attribute__((noinline, noclone)) filter_luma_edge_4(uint8_t *pix, int xstride, int ystride,
                                int pshift, int bd_shift, int max_pix,
                                int beta_8, const int tc_8[2],
                                const uint8_t no_p[2], const uint8_t no_q[2])
@@ -725,7 +727,7 @@ static void __attribute__((noinline)) filter_luma_h8_u16(uint8_t *pix, int ystri
 }
 #endif
 
-static inline void filter_chroma_edge_4(uint8_t *pix, int xstride, int ystride,
+static void __attribute__((noinline, noclone)) filter_chroma_edge_4(uint8_t *pix, int xstride, int ystride,
                                         int pshift, int bd_shift, int max_pix,
                                         const int tc_8[2],
                                         const uint8_t no_p[2], const uint8_t no_q[2])
@@ -817,6 +819,7 @@ static void store_stripe(uint64_t plane_ea, int32_t linesize, int pshift,
   }
 }
 
+#if 0
 static void fetch_qp_row(const hevc_spu_job_t *j, int8_t *dst, int y_px)
 {
   uint32_t y_cb = (uint32_t)(y_px >> j->log2_min_cb_size);
@@ -831,6 +834,7 @@ static void fetch_bs_row(uint64_t bs_ea, uint32_t bs_width, uint8_t *dst, int y_
   uint8_t *p = spu_dma_get_unaligned(ls_dma, ea, bs_width, SPU_DMA_TAG);
   memcpy(dst, p, bs_width);
 }
+#endif
 
 static void fetch_pcm_row(const hevc_spu_job_t *j, uint8_t *dst, int y_px)
 {
@@ -857,6 +861,7 @@ static inline uint8_t pcm_at(const hevc_spu_job_t *j, const uint8_t *row, int x_
   return row[x_pu];
 }
 
+#if 0
 void __attribute__((optimize("O2"))) hevc_spu_deblock_v(const hevc_spu_job_t *j)
 {
   const int pshift    = (int)j->pixel_shift;
@@ -1309,6 +1314,7 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_h(const hevc_spu_job_t *j)
     }
   }
 }
+#endif
 
 /* ============================================================================
  * r37: Fused vertical + horizontal deblocking per CTB row (TEE-style single
@@ -1327,7 +1333,7 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_h(const hevc_spu_job_t *j)
  * bs_width <= 480, min_cb_width <= 240, ctb_y_start/end or ctr_ea set.
  * ========================================================================== */
 
-#define FUSED_BS_SLOT 496u   /* bs_width(480) + 16-byte unaligned headroom */
+#define FUSED_BS_SLOT 496u   /* bs_width(481) + 15-byte unaligned headroom, 16B aligned */
 #define FUSED_QP_SLOT 288u   /* min_cb_width(240) + headroom */
 #define FUSED_HBS_OFF 0u
 #define FUSED_QP_OFF  7936u  /* 16 * FUSED_BS_SLOT */
