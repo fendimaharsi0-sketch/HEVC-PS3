@@ -49,7 +49,7 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r40 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r43 (" __DATE__ " " __TIME__ ")"
 
 /* Registration hooks inside ext/ffmpeg/libavcodec/hevc/hevcdec.c */
 extern void ff_ps3_hevc_attach(AVCodecContext *avctx,
@@ -353,9 +353,14 @@ static hevc_cell_slot_t *cell_pool_acquire(ps3_hevc_dec_t *hd, hevc_cell_pool_t 
   if (p == NULL)
     return NULL;
 
+  /* Fast-drop (1x10ms) only when genuinely behind audio (>100ms); otherwise
+   * allow up to 12x25ms (300ms) so vd_hold backpressure after keyframe jumps
+   * doesn't discard valid decoded frames. */
+  const int max_attempts = (hd != NULL && hd->last_drift_ms > 100) ? 1 : 12;
+  const int wait_ms      = (hd != NULL && hd->last_drift_ms > 100) ? 10 : 25;
   const int nslots = p->num_slots;
   hts_mutex_lock(&p->lock);
-  for (int attempt = 0; attempt < 40; attempt++) {
+  for (int attempt = 0; attempt < max_attempts; attempt++) {
     for (int i = 0; i < nslots; i++) {
       int idx = (p->next_rr + i) % nslots;
       if (!p->slots[idx].busy) {
@@ -368,7 +373,7 @@ static hevc_cell_slot_t *cell_pool_acquire(ps3_hevc_dec_t *hd, hevc_cell_pool_t 
     }
     if (hd != NULL)
       hd->stat_cell_waits++;
-    hts_cond_wait_timeout(&p->free_cond, &p->lock, 25);
+    hts_cond_wait_timeout(&p->free_cond, &p->lock, wait_ms);
   }
   hts_mutex_unlock(&p->lock);
   if (hd != NULL)
@@ -1039,7 +1044,9 @@ static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
 
   /* Avoid switching GLW video engine mid-stream if CELL pool is already active */
   if (hd->cell_pool != NULL) {
-    TRACE(TRACE_INFO, "PS3_HEVC", "CELL slot pool busy (timeout); dropping frame %dx%d to keep RSX sync", w, h);
+    if ((hd->stat_cell_timeouts & 15u) == 1u)
+      TRACE(TRACE_INFO, "PS3_HEVC", "CELL slot pool busy (timeout #%u); dropping frame %dx%d to keep RSX sync",
+            hd->stat_cell_timeouts, w, h);
     hd->win_dlv_us += (uint64_t)(arch_get_ts() - dlv_t0);
     return;
   }
