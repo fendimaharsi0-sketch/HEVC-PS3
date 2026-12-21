@@ -595,9 +595,9 @@ static void fetch_stripe(uint64_t plane_ea, int32_t linesize, int pshift,
       (ls_stride & 15) == 0) {
     for (int r = 0; r < rows; r++) {
       uint64_t ea = plane_ea + (int64_t)(y_start + r) * linesize + (x_start << pshift);
-      spu_dma_get_async(dst_base + r * ls_stride, ea, bytes, (uint32_t)(1 + (r & 15)));
+      spu_dma_get_async(dst_base + r * ls_stride, ea, bytes, 1u);
     }
-    spu_dma_wait_mask(0x1FFFEu);
+    spu_dma_wait(1u);
     return;
   }
 
@@ -629,16 +629,11 @@ static void store_stripe(uint64_t plane_ea, int32_t linesize, int pshift,
 
   if (((plane_ea | (uint32_t)linesize | bytes | (uint32_t)(uintptr_t)src_base | (uint32_t)(x_start << pshift)) & 15u) == 0u &&
       (ls_stride & 15) == 0) {
-    uint32_t active_mask = 0;
     for (int r = 0; r < rows; r++) {
-      uint32_t tag = (uint32_t)(1 + (r & 15));
-      if (r >= 16)
-        spu_dma_wait(tag);
       uint64_t ea = plane_ea + (int64_t)(y_start + r) * linesize + (x_start << pshift);
-      spu_dma_put_async(src_base + r * ls_stride, ea, bytes, tag);
-      active_mask |= (1u << tag);
+      spu_dma_put_async(src_base + r * ls_stride, ea, bytes, 1u);
     }
-    spu_dma_wait_mask(active_mask);
+    spu_dma_wait(1u);
     return;
   }
 

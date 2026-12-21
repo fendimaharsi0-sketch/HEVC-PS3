@@ -49,7 +49,7 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r44 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r47 (" __DATE__ " " __TIME__ ")"
 
 /* Registration hooks inside ext/ffmpeg/libavcodec/hevc/hevcdec.c */
 extern void ff_ps3_hevc_attach(AVCodecContext *avctx,
@@ -354,11 +354,11 @@ static hevc_cell_slot_t *cell_pool_acquire(ps3_hevc_dec_t *hd, hevc_cell_pool_t 
   if (p == NULL)
     return NULL;
 
-  /* Fast-drop (1x10ms) only when genuinely behind audio (>100ms); otherwise
-   * allow up to 12x25ms (300ms) so vd_hold backpressure after keyframe jumps
-   * doesn't discard valid decoded frames. */
-  const int max_attempts = (hd != NULL && hd->last_drift_ms > 100) ? 1 : 12;
-  const int wait_ms      = (hd != NULL && hd->last_drift_ms > 100) ? 10 : 25;
+  /* Fast-drop (1x10ms) only when genuinely far behind audio (>400ms); otherwise
+   * allow up to 12x25ms (300ms) so momentary spikes and vd_hold backpressure
+   * don't discard valid decoded frames. */
+  const int max_attempts = (hd != NULL && hd->last_drift_ms > 400) ? 1 : 12;
+  const int wait_ms      = (hd != NULL && hd->last_drift_ms > 400) ? 10 : 25;
   const int nslots = p->num_slots;
   hts_mutex_lock(&p->lock);
   for (int attempt = 0; attempt < max_attempts; attempt++) {
@@ -390,14 +390,15 @@ static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *v
                                           const media_buf_meta_t *mbm,
                                           frame_info_t *out_fi,
                                           hevc_cell_slot_t **out_slot,
-                                          int64_t *out_dlv_t0);
+                                          int64_t *out_dlv_t0,
+                                          int use_ent_pack);
 
 static void ps3_hevc_deliver_frame_mbm(ps3_hevc_dec_t *hd, video_decoder_t *vd,
                                        AVCodecContext *ctx, AVFrame *frame,
                                        const media_codec_t *mc,
                                        const media_buf_meta_t *mbm)
 {
-  (void)ps3_hevc_deliver_frame_mbm_opt(hd, vd, ctx, frame, mc, mbm, NULL, NULL, NULL);
+  (void)ps3_hevc_deliver_frame_mbm_opt(hd, vd, ctx, frame, mc, mbm, NULL, NULL, NULL, 0);
 }
 
 static int copy_async_staging_buf(void **buf, size_t *cap, const void *src, size_t bytes)
@@ -503,7 +504,8 @@ static int ps3_hevc_pack_pending_defer(ps3_hevc_dec_t *hd,
                                        video_decoder_t **out_vd,
                                        frame_info_t *out_fi,
                                        hevc_cell_slot_t **out_slot,
-                                       int64_t *out_dlv_t0)
+                                       int64_t *out_dlv_t0,
+                                       int use_ent_pack)
 {
   *out_vd = NULL;
   *out_slot = NULL;
@@ -513,7 +515,8 @@ static int ps3_hevc_pack_pending_defer(ps3_hevc_dec_t *hd,
   int deferred = ps3_hevc_deliver_frame_mbm_opt(hd, vd, hd->pending_ctx,
                                                 hd->pending_frame, hd->pending_mc,
                                                 &hd->pending_mbm,
-                                                out_fi, out_slot, out_dlv_t0);
+                                                out_fi, out_slot, out_dlv_t0,
+                                                use_ent_pack);
   if (deferred)
     *out_vd = vd;
   av_frame_unref(hd->pending_frame);
@@ -577,25 +580,14 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
 
   ps3_hevc_wait_async(hd);
 
-  /* Pack pending RSX output on the 4 idle Pixel SPEs, but defer video_deliver_frame()
-   * until AFTER signaling async_worker so delivery overlaps frame N recon on SPEs. */
-  video_decoder_t  *def_vd   = NULL;
-  hevc_cell_slot_t *def_slot = NULL;
-  frame_info_t      def_fi;
-  int64_t           def_t0   = 0;
-  int deferred = ps3_hevc_pack_pending_defer(hd, &def_vd, &def_fi, &def_slot, &def_t0);
-
   if (desc == NULL) {
-    if (deferred) {
-      if (video_deliver_frame(def_vd, &def_fi) != 0)
-        cell_slot_release(def_slot);
-      hd->win_dlv_us += (uint64_t)(arch_get_ts() - def_t0);
-    }
+    ps3_hevc_flush_pending(hd, 0);
     return 0;
   }
 
+  /* Dispatch frame N to the 4 Pixel SPEs FIRST when possible, then pack pending
+   * frame N-1 on the 2 idle Entropy SPEs + call video_deliver_frame() in parallel! */
   if (desc->async_mode && hd->async_init && (!has_flt || staged_ok)) {
-    /* Retain PPU/DPB frames so PPU can start entropy for frame N+1 immediately */
     uint32_t nrefs = desc->hdr ? desc->hdr->num_refs : 0;
     if (nrefs > HEVC_REC_MAX_REFS)
       nrefs = HEVC_REC_MAX_REFS;
@@ -627,7 +619,11 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
     hts_cond_signal(&hd->async_req_cond);
     hts_mutex_unlock(&hd->async_lock);
 
-    if (deferred) {
+    video_decoder_t  *def_vd   = NULL;
+    hevc_cell_slot_t *def_slot = NULL;
+    frame_info_t      def_fi;
+    int64_t           def_t0   = 0;
+    if (ps3_hevc_pack_pending_defer(hd, &def_vd, &def_fi, &def_slot, &def_t0, 1)) {
       if (video_deliver_frame(def_vd, &def_fi) != 0)
         cell_slot_release(def_slot);
       hd->win_dlv_us += (uint64_t)(arch_get_ts() - def_t0);
@@ -636,11 +632,7 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
   }
 
 fallback_sync:;
-  if (deferred) {
-    if (video_deliver_frame(def_vd, &def_fi) != 0)
-      cell_slot_release(def_slot);
-    hd->win_dlv_us += (uint64_t)(arch_get_ts() - def_t0);
-  }
+  ps3_hevc_flush_pending(hd, 0);
   int64_t t0 = arch_get_ts();
   int r = ps3_hevc_spu_recon_frame(hd->spu, desc);
   hd->win_spu_rec_us += (uint64_t)(arch_get_ts() - t0);
@@ -954,7 +946,8 @@ static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *v
                                           const media_buf_meta_t *mbm,
                                           frame_info_t *out_fi,
                                           hevc_cell_slot_t **out_slot,
-                                          int64_t *out_dlv_t0)
+                                          int64_t *out_dlv_t0,
+                                          int use_ent_pack)
 {
   if (mbm->mbm_skip)
     return 0;
@@ -1070,10 +1063,17 @@ static int ps3_hevc_deliver_frame_mbm_opt(ps3_hevc_dec_t *hd, video_decoder_t *v
     const int32_t src_linesize[3] = { frame->linesize[0], frame->linesize[1], frame->linesize[2] };
 
     const int64_t pck_t0 = arch_get_ts();
-    ps3_hevc_spu_pack_rsx(hd->spu, (uint32_t)w, (uint32_t)h,
-                          (uint32_t)bit_depth, (uint32_t)chroma_idc,
-                          src_data, src_linesize,
-                          slot->ptr, slot->pitch);
+    if (use_ent_pack) {
+      ps3_hevc_spu_pack_rsx_ent(hd->spu, (uint32_t)w, (uint32_t)h,
+                                (uint32_t)bit_depth, (uint32_t)chroma_idc,
+                                src_data, src_linesize,
+                                slot->ptr, slot->pitch);
+    } else {
+      ps3_hevc_spu_pack_rsx(hd->spu, (uint32_t)w, (uint32_t)h,
+                            (uint32_t)bit_depth, (uint32_t)chroma_idc,
+                            src_data, src_linesize,
+                            slot->ptr, slot->pitch);
+    }
     hd->win_spu_pack_us += (uint64_t)(arch_get_ts() - pck_t0);
 
     fi.fi_type        = 'CELL';

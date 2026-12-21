@@ -704,9 +704,13 @@ $(BUILDDIR)/spu_hevc.elf: $(filter-out src/arch/ps3/spu_hevc/hevc_spu_recon.c,$(
 	$(SPU_CC) -O3 $(SPU_HEVC_CFLAGS) $(addprefix $(C)/,$(filter-out src/arch/ps3/spu_hevc/hevc_spu_recon.c,$(SPU_HEVC_SRCS))) $(BUILDDIR)/spu_hevc_recon.o -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
 	$(SPU_STRIP) -s -o $@ $@.unstripped
 
-$(BUILDDIR)/spu_hevc_ent.elf: $(SPU_HEVC_ENT_SRCS) $(SPU_HEVC_ENT_HDRS) Makefile
+$(BUILDDIR)/spu_hevc_pack_ent.o: src/arch/ps3/spu_hevc/hevc_spu_pack.c $(SPU_HEVC_HDRS) Makefile
 	@mkdir -p $(dir $@)
-	$(SPU_CC) -O3 $(SPU_HEVC_CFLAGS) $(addprefix $(C)/,$(SPU_HEVC_ENT_SRCS)) -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
+	$(SPU_CC) -O3 $(SPU_HEVC_CFLAGS) -DHEVC_PACK_ENT -c $(C)/$< -o $@
+
+$(BUILDDIR)/spu_hevc_ent.elf: $(SPU_HEVC_ENT_SRCS) $(BUILDDIR)/spu_hevc_pack_ent.o $(SPU_HEVC_ENT_HDRS) Makefile
+	@mkdir -p $(dir $@)
+	$(SPU_CC) -O3 $(SPU_HEVC_CFLAGS) $(addprefix $(C)/,$(SPU_HEVC_ENT_SRCS)) $(BUILDDIR)/spu_hevc_pack_ent.o -L$(PS3DEV)/spu/lib -lsputhread -o $@.unstripped
 	$(SPU_STRIP) -s -o $@ $@.unstripped
 
 $(BUILDDIR)/src/arch/ps3/ps3_hevc_spu_bin.o: src/arch/ps3/ps3_hevc_spu_bin.S $(BUILDDIR)/spu_hevc.elf $(BUILDDIR)/spu_hevc_ent.elf Makefile
