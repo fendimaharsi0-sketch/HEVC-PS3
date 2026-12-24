@@ -652,22 +652,65 @@ get_cabac_bypass_reg(int32_t * __restrict__ p_low, int32_t rc_range)
   return mask + 1;
 }
 
+/* floor((2^24 - 1) / R) for CABAC range R = 256 .. 511 (index R - 256): bypass bins decoded up to 8
+   at a time as one quotient (same idea as TEE HEVC's hevc_cabac_rcp; bypass decoding is binary long
+   division of the offset by the range, which bypass bins do not change). */
+static const uint16_t ent_byp_rcp[256] __attribute__((aligned(16))) = {
+  65535, 65280, 65027, 64776, 64527, 64280, 64035, 63791, 63550, 63310, 63072, 62836,
+  62601, 62368, 62137, 61908, 61680, 61455, 61230, 61008, 60787, 60567, 60349, 60133,
+  59918, 59705, 59493, 59283, 59074, 58867, 58661, 58457, 58254, 58052, 57852, 57653,
+  57456, 57260, 57065, 56871, 56679, 56488, 56299, 56111, 55924, 55738, 55553, 55370,
+  55188, 55007, 54827, 54648, 54471, 54295, 54120, 53946, 53773, 53601, 53430, 53261,
+  53092, 52924, 52758, 52593, 52428, 52265, 52103, 51941, 51781, 51622, 51463, 51306,
+  51150, 50994, 50840, 50686, 50533, 50382, 50231, 50081, 49932, 49784, 49636, 49490,
+  49344, 49200, 49056, 48913, 48770, 48629, 48489, 48349, 48210, 48072, 47934, 47798,
+  47662, 47527, 47393, 47259, 47127, 46995, 46863, 46733, 46603, 46474, 46345, 46218,
+  46091, 45964, 45839, 45714, 45590, 45466, 45343, 45221, 45100, 44979, 44858, 44739,
+  44620, 44501, 44384, 44267, 44150, 44034, 43919, 43804, 43690, 43577, 43464, 43351,
+  43240, 43129, 43018, 42908, 42799, 42690, 42581, 42473, 42366, 42259, 42153, 42048,
+  41943, 41838, 41734, 41630, 41527, 41425, 41323, 41221, 41120, 41020, 40920, 40820,
+  40721, 40622, 40524, 40427, 40329, 40233, 40136, 40041, 39945, 39850, 39756, 39662,
+  39568, 39475, 39383, 39290, 39199, 39107, 39016, 38926, 38836, 38746, 38657, 38568,
+  38479, 38391, 38304, 38216, 38130, 38043, 37957, 37871, 37786, 37701, 37617, 37532,
+  37449, 37365, 37282, 37200, 37117, 37035, 36954, 36873, 36792, 36711, 36631, 36551,
+  36472, 36393, 36314, 36235, 36157, 36080, 36002, 35925, 35848, 35772, 35696, 35620,
+  35544, 35469, 35394, 35320, 35246, 35172, 35098, 35025, 34952, 34879, 34807, 34735,
+  34663, 34592, 34521, 34450, 34379, 34309, 34239, 34169, 34100, 34030, 33961, 33893,
+  33825, 33756, 33689, 33621, 33554, 33487, 33420, 33354, 33288, 33222, 33156, 33091,
+  33026, 32961, 32896, 32832
+};
+
+/* next n (1 .. 8) bypass bins as one quotient q = floor((low >> (17 - n)) / range). The caller guarantees
+   that a bit of low lies in positions 0 .. 15 - n, so no refill happens inside these n bins. */
+static inline __attribute__((always_inline)) uint32_t
+ent_byp_peek_n(uint32_t low, uint32_t range, int n)
+{
+  uint32_t v = low >> (17 - n);
+  uint32_t q = ((v >> 1) * (uint32_t)ent_byp_rcp[(range - 256u) & 255u]) >> 23;
+  q += (uint32_t)(v - q * range >= range);
+  return q;
+}
+
+static inline __attribute__((always_inline)) int32_t
+ent_byp_skip_n(uint32_t low, uint32_t range, uint32_t q, int n)
+{
+  uint32_t v   = low >> (17 - n);
+  uint32_t rem = low & ((1u << (17 - n)) - 1u);
+  return (int32_t)(((v - q * range) << 17) | (rem << n));
+}
+
 static inline __attribute__((always_inline)) uint32_t
 get_cabac_bypass_bits_reg(int32_t * __restrict__ p_low, int32_t rc_range, int n)
 {
   uint32_t bits = 0;
   int32_t low = *p_low;
   const int32_t range = rc_range << (CABAC_BITS + 1);
-  if (__builtin_expect((uint32_t)n <= 8u && (n == 0 || (low & ((1 << (9 - n)) - 1)) != 0), 1)) {
-    for (int i = 0; i < n; i++) {
-      low += low;
-      low -= range;
-      int32_t mask = low >> 31;
-      low += range & mask;
-      bits = (bits << 1) | (uint32_t)(mask + 1);
-    }
-    *p_low = low;
-    return bits;
+  if (n == 0) return 0;
+  if (__builtin_expect(n > 0 && n <= 8 && ((uint32_t)low & ((1u << (16 - n)) - 1u)) != 0u, 1)) {
+    uint32_t ulow = (uint32_t)low, ur = (uint32_t)rc_range;
+    uint32_t q = ent_byp_peek_n(ulow, ur, n);
+    *p_low = ent_byp_skip_n(ulow, ur, q, n);
+    return q;
   }
   for (int i = 0; i < n; i++) {
     low += low;
@@ -1666,6 +1709,22 @@ ent_read_coeff_rem_reg(int32_t * __restrict__ p_low, int32_t rc_range, int base_
 {
   int pfx = 0, sfx = 0, rem = 0;
   int r = *rice;
+  uint32_t ulow = (uint32_t)*p_low, ur = (uint32_t)rc_range;
+  if (__builtin_expect(r <= 4 && (ulow & 0xFFu) != 0u, 1)) {
+    /* look at the next 8 bypass bins once: prefix ones, terminator and the r suffix bins */
+    uint32_t q8  = ent_byp_peek_n(ulow, ur, 8);
+    uint32_t inv = (~q8) & 0xFFu;
+    int ones = inv ? __builtin_clz(inv << 24) : 8;
+    int used_n = ones + 1 + r;
+    if (ones < 4 && used_n <= 8) {
+      uint32_t used = q8 >> (8 - used_n);
+      pfx = ones;
+      sfx = (int)(used & ((1u << r) - 1u));
+      *p_low = ent_byp_skip_n(ulow, ur, used, used_n);
+      rem = (pfx << r) + sfx;
+      goto rem_done;
+    }
+  }
   while (pfx < 31 && get_cabac_bypass_reg(p_low, rc_range)) pfx++;
   if (pfx < 3) {
     if (r > 0) sfx = (int)get_cabac_bypass_bits_reg(p_low, rc_range, r);
@@ -1675,6 +1734,7 @@ ent_read_coeff_rem_reg(int32_t * __restrict__ p_low, int32_t rc_range, int base_
     if (bits > 0) sfx = (int)get_cabac_bypass_bits_reg(p_low, rc_range, bits);
     rem = (((1 << (pfx - 3)) + 2) << r) + sfx;
   }
+rem_done:;
   int32_t lvl = base_lvl + rem;
   if (lvl > (3 << r))
     *rice = persistent_rice ? (r + 1) : ENT_MIN(r + 1, 4);
