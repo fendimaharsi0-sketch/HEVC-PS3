@@ -205,6 +205,15 @@ video_overlay_decode(media_pipe_t *mp, media_buf_t *mb)
 
   if(mc == NULL) {
 
+    if(mb->mb_codecid != AV_CODEC_ID_TEXT &&
+       mb->mb_codecid != AV_CODEC_ID_MOV_TEXT &&
+       mb->mb_codecid != AV_CODEC_ID_SUBRIP) {
+      TRACE(TRACE_DEBUG, "Subtitles",
+            "Ignoring unsupported embedded subtitle codec %d",
+            (int)mb->mb_codecid);
+      return;
+    }
+
     int offset = 0;
     char *str;
 

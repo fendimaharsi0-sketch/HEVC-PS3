@@ -574,6 +574,17 @@ fa_lavf_load_meta(metadata_t *md, AVFormatContext *fctx,
 	tn = ++atrack;
 	break;
       case AVMEDIA_TYPE_SUBTITLE:
+	if(codec == NULL || avctx == NULL) {
+	  /* Media without a usable decoder (e.g. bitmap/PGS subtitle) must not
+	     appear as an embedded subtitle track; otherwise its binary payload
+	     is passed to the cleartext overlay renderer and crashes the player. */
+	  TRACE(TRACE_DEBUG, "Probe",
+		" Ignoring unsupported subtitle stream #%d (codec %s)",
+		i, codecname(par->codec_id));
+	  if(avctx != NULL)
+	    avcodec_free_context(&avctx);
+	  continue;
+	}
 	tn = ++strack;
 	break;
 

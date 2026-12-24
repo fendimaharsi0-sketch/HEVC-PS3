@@ -1161,7 +1161,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
   if (gs.na_left &&
       !((!singleMCL && part_idx == 1 && (pm == PART_Nx2N || pm == PART_nLx2N || pm == PART_nRx2N)) ||
         is_diff_mer(xA1, yA1, x0, y0))) {
-    mA1 = mvf_at(xA1 >> 2, yA1 >> 2);
+    mA1 = mvf_at(xA1 >> gs.log2_min_pu, yA1 >> gs.log2_min_pu);
     avA1 = (mA1->pred_flag != HEVC_ENT_PF_INTRA);
     if (avA1) {
       cand[nb_cand] = *mA1;
@@ -1175,7 +1175,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
   if (gs.na_up &&
       !((!singleMCL && part_idx == 1 && (pm == PART_2NxN || pm == PART_2NxnU || pm == PART_2NxnD)) ||
         is_diff_mer(xB1, yB1, x0, y0))) {
-    mB1 = mvf_at(xB1 >> 2, yB1 >> 2);
+    mB1 = mvf_at(xB1 >> gs.log2_min_pu, yB1 >> gs.log2_min_pu);
     avB1 = (mB1->pred_flag != HEVC_ENT_PF_INTRA);
     if (avB1 && !(avA1 && compare_mv_ref_idx(mB1, mA1))) {
       cand[nb_cand] = *mB1;
@@ -1186,7 +1186,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
 
   if (gs.na_ur_sap && xB0 < gs.width && z_scan_block_avail(x0, y0, xB0, yB0) &&
       !is_diff_mer(xB0, yB0, x0, y0)) {
-    const hevc_ent_mvf_t *mB0 = mvf_at(xB0 >> 2, yB0 >> 2);
+    const hevc_ent_mvf_t *mB0 = mvf_at(xB0 >> gs.log2_min_pu, yB0 >> gs.log2_min_pu);
     if (mB0->pred_flag != HEVC_ENT_PF_INTRA && !(avB1 && compare_mv_ref_idx(mB0, mB1))) {
       cand[nb_cand] = *mB0;
       if (merge_idx == nb_cand) { goto done; }
@@ -1196,7 +1196,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
 
   if (gs.na_bl && yA0 < gs.height && z_scan_block_avail(x0, y0, xA0, yA0) &&
       !is_diff_mer(xA0, yA0, x0, y0)) {
-    const hevc_ent_mvf_t *mA0 = mvf_at(xA0 >> 2, yA0 >> 2);
+    const hevc_ent_mvf_t *mA0 = mvf_at(xA0 >> gs.log2_min_pu, yA0 >> gs.log2_min_pu);
     if (mA0->pred_flag != HEVC_ENT_PF_INTRA && !(avA1 && compare_mv_ref_idx(mA0, mA1))) {
       cand[nb_cand] = *mA0;
       if (merge_idx == nb_cand) { goto done; }
@@ -1205,7 +1205,7 @@ static void luma_mv_merge_mode(int x0, int y0, int nPbW, int nPbH,
   }
 
   if (gs.na_ul && !is_diff_mer(xB2, yB2, x0, y0)) {
-    const hevc_ent_mvf_t *mB2 = mvf_at(xB2 >> 2, yB2 >> 2);
+    const hevc_ent_mvf_t *mB2 = mvf_at(xB2 >> gs.log2_min_pu, yB2 >> gs.log2_min_pu);
     if (mB2->pred_flag != HEVC_ENT_PF_INTRA &&
         !(avA1 && compare_mv_ref_idx(mB2, mA1)) &&
         !(avB1 && compare_mv_ref_idx(mB2, mB1)) && nb_cand != 4) {
@@ -1318,13 +1318,13 @@ static void luma_mv_mvp_mode_lx(int x0, int y0, int nPbW, int nPbH,
   int xA0 = x0 - 1, yA0 = y0 + nPbH;
   const hevc_ent_mvf_t *mA0 = NULL;
   if (gs.na_bl && yA0 < gs.height && z_scan_block_avail(x0, y0, xA0, yA0)) {
-    const hevc_ent_mvf_t *t = mvf_at(xA0 >> 2, yA0 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xA0 >> gs.log2_min_pu, yA0 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mA0 = t;
   }
   int xA1 = x0 - 1, yA1 = y0 + nPbH - 1;
   const hevc_ent_mvf_t *mA1 = NULL;
   if (gs.na_left) {
-    const hevc_ent_mvf_t *t = mvf_at(xA1 >> 2, yA1 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xA1 >> gs.log2_min_pu, yA1 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mA1 = t;
   }
 
@@ -1351,19 +1351,19 @@ b_cand:;
   int xB0 = x0 + nPbW, yB0 = y0 - 1;
   const hevc_ent_mvf_t *mB0 = NULL;
   if (gs.na_ur_sap && xB0 < gs.width && z_scan_block_avail(x0, y0, xB0, yB0)) {
-    const hevc_ent_mvf_t *t = mvf_at(xB0 >> 2, yB0 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xB0 >> gs.log2_min_pu, yB0 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mB0 = t;
   }
   int xB1 = x0 + nPbW - 1, yB1 = y0 - 1;
   const hevc_ent_mvf_t *mB1 = NULL;
   if (gs.na_up) {
-    const hevc_ent_mvf_t *t = mvf_at(xB1 >> 2, yB1 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xB1 >> gs.log2_min_pu, yB1 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mB1 = t;
   }
   int xB2 = x0 - 1, yB2 = y0 - 1;
   const hevc_ent_mvf_t *mB2 = NULL;
   if (gs.na_ul) {
-    const hevc_ent_mvf_t *t = mvf_at(xB2 >> 2, yB2 >> 2);
+    const hevc_ent_mvf_t *t = mvf_at(xB2 >> gs.log2_min_pu, yB2 >> gs.log2_min_pu);
     if (t->pred_flag != HEVC_ENT_PF_INTRA) mB2 = t;
   }
 
@@ -2974,9 +2974,10 @@ static int hevc_spu_ent_run_inner(const hevc_ent_job_t *j)
       /* Save 16x16 colocated MVF samples if reference frame */
       if (j->is_ref_frame) {
         int ctb16 = 1 << (gs.log2_ctb - 4);
+        int col_step = 16 >> gs.log2_min_pu;
         for (int ly16 = 0; ly16 < ctb16; ly16++)
           for (int lx16 = 0; lx16 < ctb16; lx16++)
-            ls_row_col16[ly16][rx * ctb16 + lx16] = ls_ctb_mvf[ly16 * 4][lx16 * 4];
+            ls_row_col16[ly16][rx * ctb16 + lx16] = ls_ctb_mvf[ly16 * col_step][lx16 * col_step];
       }
 
       /* Advance Left & Top CTB-edge neighbor caches */
