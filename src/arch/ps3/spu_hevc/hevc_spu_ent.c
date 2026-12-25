@@ -600,6 +600,55 @@ static int32_t __attribute__((noinline)) ent_cabac_refill2_low(ent_cabac_t *c, i
   return low;
 }
 
+static inline __attribute__((always_inline)) int32_t
+ent_cabac_refill2_fast(ent_cabac_t *c, int32_t low)
+{
+  if (__builtin_expect(c->bytestream >= c->refill_lim, 0))
+    return ent_cabac_refill2_low(c, low);
+  unsigned x = (unsigned)(low ^ (low - 1));
+  int i = 15 - __builtin_clz(x);
+  if (__builtin_expect(i > 7, 0)) i = 7;
+  int add = -CABAC_MASK + (c->bytestream[0] << 9) + (c->bytestream[1] << 1);
+  low += add << i;
+  c->bytestream += 2;
+  return low;
+}
+
+static inline __attribute__((always_inline)) int
+get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
+                   uint8_t * __restrict__ state)
+{
+  int s = *state;
+  int32_t range = *p_range;
+  int32_t low   = *p_low;
+  const uint8_t *const tbl = ent_cabac_tables;
+  int RangeLPS = tbl[H264_LPS_RANGE_OFFSET + 2 * (range & 0xC0) + s];
+
+  range -= RangeLPS;
+  int r_sh = range << (CABAC_BITS + 1);
+  int lps_mask = (r_sh - low) >> 31;
+  low     -= r_sh & lps_mask;
+  range    = lps_mask ? RangeLPS : range;
+  s       ^= lps_mask;
+  *state   = tbl[H264_MLPS_STATE_OFFSET + 128 + s];
+  int bit  = s & 1;
+
+#if defined(__SPU__)
+  int shift = __builtin_clz((unsigned)range) - 23;
+#elif defined(__GNUC__)
+  int shift = (range > 0) ? (__builtin_clz((unsigned)range) - 23) : 9;
+#else
+  int shift = tbl[H264_NORM_SHIFT_OFFSET + range];
+#endif
+  range  <<= shift;
+  low    <<= shift;
+  if (__builtin_expect(!(low & CABAC_MASK), 0))
+    low = ent_cabac_refill2_fast(&gs.cc, low);
+  *p_range = range;
+  *p_low   = low;
+  return bit;
+}
+
 static inline __attribute__((always_inline)) int
 get_cabac_reg(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
               uint8_t * __restrict__ state)
@@ -1947,20 +1996,20 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       if (cmp_row >= 4) {
         uint8_t s_loc = scf_state[2];
         for (int n = n_end; n > 0; n--) {
-          if (get_cabac_reg(&rc_low, &rc_range, &s_loc))
+          if (get_cabac_reg_fast(&rc_low, &rc_range, &s_loc))
             sig_idx[nb_sig++] = (uint8_t)n;
         }
         scf_state[2] = s_loc;
       } else if (cmp_row == 0) {
         const uint8_t *sc4 = sig_ctx_4x4[scan_idx];
         for (int n = n_end; n > 0; n--) {
-          if (get_cabac_reg(&rc_low, &rc_range, &scf_state[sc4[n]]))
+          if (get_cabac_reg_fast(&rc_low, &rc_range, &scf_state[sc4[n]]))
             sig_idx[nb_sig++] = (uint8_t)n;
         }
       } else {
         uint32_t sc_cur = sig_ctx_p2[scan_idx][cmp_row - 1] << ((15 - n_end) * 2);
         for (int n = n_end; n > 0; n--, sc_cur <<= 2) {
-          if (get_cabac_reg(&rc_low, &rc_range, &scf_state[sc_cur >> 30]))
+          if (get_cabac_reg_fast(&rc_low, &rc_range, &scf_state[sc_cur >> 30]))
             sig_idx[nb_sig++] = (uint8_t)n;
         }
       }
@@ -1991,7 +2040,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
       int g1_lim = (nb_sig > 8) ? 8 : nb_sig;
       uint8_t *const g1_base = &gs.cabac_state[COEFF_ABS_LEVEL_GREATER1_FLAG_OFFSET + (ctx_set << 2) + (c_idx ? 16 : 0)];
       for (int m = 0; m < g1_lim; m++) {
-        int g1 = get_cabac_reg(&rc_low, &rc_range, &g1_base[greater1_ctx]);
+        int g1 = get_cabac_reg_fast(&rc_low, &rc_range, &g1_base[greater1_ctx]);
         gt1_mask |= ((uint32_t)g1 << m);
         greater1_ctx = g1 ? 0 : (greater1_ctx + ((uint32_t)(greater1_ctx - 1) < 2u));
       }
