@@ -1849,8 +1849,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
   }
   num_coeff++;
   int num_last_sub = (num_coeff - 1) >> 4;
-  int max_cg = (1 << (log2_tr_sz - 2)) - 1;
-  uint64_t cg_mask = 0;
+  uint8_t cg_row[9] = { 0 };
   int greater1_ctx = 1;
   int n_sp = 0;
   int max_yc = 0;
@@ -1858,7 +1857,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
   const int use_fast_dq = (!gs.cu_tq_bypass && !scale_mat);
   const int32_t scale16 = scale << 4;
   const int fast_s32 = ((uint32_t)scale <= 16383u);
-  int32_t dq_lut[5] = { 0 };
+  int32_t dq_lut[5];
   if (use_fast_dq) {
     if (fast_s32) {
       dq_lut[0] = (int32_t)ent_clip_i16(((-2 * scale16) + add) >> shift);
@@ -1875,22 +1874,19 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
 
   for (int i = num_last_sub; i >= 0; i--) {
     int x_cg = sx_cg[i], y_cg = sy_cg[i];
-    int cg_bit = (x_cg << 3) | y_cg;
     int offset = i << 4;
-    int implicit_nz = 0, prev_sig = 0, sig_cg;
+    int implicit_nz = 0, sig_cg;
     uint8_t sig_idx[17];
     int nb_sig = 0;
 
+    int prev_sig = ((cg_row[x_cg + 1] >> y_cg) & 1) | (((cg_row[x_cg] >> (y_cg + 1)) & 1) << 1);
     if (i < num_last_sub && i > 0) {
-      int ctx_cg = 0;
-      if (x_cg < max_cg) ctx_cg += (int)((cg_mask >> (cg_bit + 8)) & 1ULL);
-      if (y_cg < max_cg) ctx_cg += (int)((cg_mask >> (cg_bit + 1)) & 1ULL);
-      sig_cg = RC_CABAC(SIGNIFICANT_COEFF_GROUP_FLAG_OFFSET + (ctx_cg ? 1 : 0) + (c_idx ? 2 : 0));
+      sig_cg = RC_CABAC(SIGNIFICANT_COEFF_GROUP_FLAG_OFFSET + (prev_sig ? 1 : 0) + (c_idx ? 2 : 0));
       implicit_nz = 1;
     } else {
       sig_cg = ((x_cg == x_cg_last && y_cg == y_cg_last) || (x_cg == 0 && y_cg == 0));
     }
-    if (sig_cg) cg_mask |= (1ULL << cg_bit);
+    if (sig_cg) cg_row[x_cg] |= (uint8_t)(1u << y_cg);
 
     int last_scan = num_coeff - offset - 1;
     int n_end;
@@ -1901,36 +1897,36 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
     } else {
       n_end = 15;
     }
-    if (x_cg < max_cg) prev_sig  = (int)((cg_mask >> (cg_bit + 8)) & 1ULL);
-    if (y_cg < max_cg) prev_sig += (int)(((cg_mask >> (cg_bit + 1)) & 1ULL) << 1);
 
     if (sig_cg && n_end >= 0) {
-      #define SIG16(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15) ( \
-        ((uint64_t)(a0)  <<  0) | ((uint64_t)(a1)  <<  4) | ((uint64_t)(a2)  <<  8) | ((uint64_t)(a3)  << 12) | \
-        ((uint64_t)(a4)  << 16) | ((uint64_t)(a5)  << 20) | ((uint64_t)(a6)  << 24) | ((uint64_t)(a7)  << 28) | \
-        ((uint64_t)(a8)  << 32) | ((uint64_t)(a9)  << 36) | ((uint64_t)(a10) << 40) | ((uint64_t)(a11) << 44) | \
-        ((uint64_t)(a12) << 48) | ((uint64_t)(a13) << 52) | ((uint64_t)(a14) << 56) | ((uint64_t)(a15) << 60))
-      static const uint64_t sig_ctx_p[3][4] = {
-        { /* SCAN_DIAG */
-          SIG16(0,2,1,6, 3,4,7,6, 4,5,7,8, 5,8,8,8),
-          SIG16(1,1,1,1, 1,1,0,0, 0,0,0,0, 0,0,0,0),
-          SIG16(2,1,2,0, 1,2,0,0, 1,2,0,0, 1,0,0,0),
-          SIG16(2,2,1,2, 1,0,2,1, 0,0,1,0, 0,0,0,0),
+      #define SIG16_2B(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15) ( \
+        ((uint32_t)(a0)  <<  0) | ((uint32_t)(a1)  <<  2) | ((uint32_t)(a2)  <<  4) | ((uint32_t)(a3)  <<  6) | \
+        ((uint32_t)(a4)  <<  8) | ((uint32_t)(a5)  << 10) | ((uint32_t)(a6)  << 12) | ((uint32_t)(a7)  << 14) | \
+        ((uint32_t)(a8)  << 16) | ((uint32_t)(a9)  << 18) | ((uint32_t)(a10) << 20) | ((uint32_t)(a11) << 22) | \
+        ((uint32_t)(a12) << 24) | ((uint32_t)(a13) << 26) | ((uint32_t)(a14) << 28) | ((uint32_t)(a15) << 30))
+      static const uint8_t sig_ctx_4x4[3][16] = {
+        { 0,2,1,6, 3,4,7,6, 4,5,7,8, 5,8,8,8 }, /* SCAN_DIAG */
+        { 0,1,4,5, 2,3,4,5, 6,6,8,8, 7,7,8,8 }, /* SCAN_HORIZ */
+        { 0,2,6,7, 1,3,6,7, 4,4,8,8, 5,5,8,8 }, /* SCAN_VERT */
+      };
+      static const uint32_t sig_ctx_p2[3][3] = {
+        { /* SCAN_DIAG (cmp_row 1, 2, 3) */
+          SIG16_2B(1,1,1,1, 1,1,0,0, 0,0,0,0, 0,0,0,0),
+          SIG16_2B(2,1,2,0, 1,2,0,0, 1,2,0,0, 1,0,0,0),
+          SIG16_2B(2,2,1,2, 1,0,2,1, 0,0,1,0, 0,0,0,0),
         },
         { /* SCAN_HORIZ */
-          SIG16(0,1,4,5, 2,3,4,5, 6,6,8,8, 7,7,8,8),
-          SIG16(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
-          SIG16(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
-          SIG16(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
+          SIG16_2B(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
+          SIG16_2B(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
+          SIG16_2B(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
         },
         { /* SCAN_VERT */
-          SIG16(0,2,6,7, 1,3,6,7, 4,4,8,8, 5,5,8,8),
-          SIG16(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
-          SIG16(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
-          SIG16(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
+          SIG16_2B(1,1,1,0, 1,1,0,0, 1,0,0,0, 0,0,0,0),
+          SIG16_2B(2,1,0,0, 2,1,0,0, 2,1,0,0, 2,1,0,0),
+          SIG16_2B(2,2,2,2, 1,1,1,1, 0,0,0,0, 0,0,0,0),
         },
       };
-      #undef SIG16
+      #undef SIG16_2B
       int cmp_row;
       int scf = c_idx ? 27 : 0;
       if (j->transform_skip_context_enabled && (tskip || gs.cu_tq_bypass)) {
@@ -1955,10 +1951,16 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             sig_idx[nb_sig++] = (uint8_t)n;
         }
         scf_state[2] = s_loc;
+      } else if (cmp_row == 0) {
+        const uint8_t *sc4 = sig_ctx_4x4[scan_idx];
+        for (int n = n_end; n > 0; n--) {
+          if (get_cabac_reg(&rc_low, &rc_range, &scf_state[sc4[n]]))
+            sig_idx[nb_sig++] = (uint8_t)n;
+        }
       } else {
-        uint64_t sc_cur = sig_ctx_p[scan_idx][cmp_row] << ((15 - n_end) * 4);
-        for (int n = n_end; n > 0; n--, sc_cur <<= 4) {
-          if (get_cabac_reg(&rc_low, &rc_range, &scf_state[(uint32_t)(sc_cur >> 60)]))
+        uint32_t sc_cur = sig_ctx_p2[scan_idx][cmp_row - 1] << ((15 - n_end) * 2);
+        for (int n = n_end; n > 0; n--, sc_cur <<= 2) {
+          if (get_cabac_reg(&rc_low, &rc_range, &scf_state[sc_cur >> 30]))
             sig_idx[nb_sig++] = (uint8_t)n;
         }
       }
