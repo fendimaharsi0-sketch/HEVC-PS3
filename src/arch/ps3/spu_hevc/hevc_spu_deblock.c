@@ -757,10 +757,32 @@ static void __attribute__((noinline, optimize("O2"))) filter_luma_v4_u16(uint8_t
   static const vec_uchar16 t4a    = {  0, 1,  8, 9, 16,17, 24,25,  2, 3, 10,11, 18,19, 26,27 };
   static const vec_uchar16 t4b    = {  4, 5, 12,13, 20,21, 28,29,  6, 7, 14,15, 22,23, 30,31 };
 
-  vec_short8 r0 = db_load_row8_u16(pm4);
-  vec_short8 r1 = db_load_row8_u16(pm4 + ys16);
-  vec_short8 r2 = db_load_row8_u16(pm4 + 2 * ys16);
-  vec_short8 r3 = db_load_row8_u16(pm4 + 3 * ys16);
+  const int fast_al16 = ((((uintptr_t)pix | (uint32_t)ystride_b) & 15u) == 0u);
+  static const vec_uchar16 pat8   = { 8,9,10,11,12,13,14,15, 16,17,18,19,20,21,22,23 };
+  static const vec_uchar16 rmw_lo = { 0,1,2,3,4,5,6,7, 16,17,18,19,20,21,22,23 };
+  static const vec_uchar16 rmw_hi = { 8,9,10,11,12,13,14,15, 24,25,26,27,28,29,30,31 };
+  vec_short8 q00, q01, q02, q03, q10, q11, q12, q13;
+  vec_short8 r0, r1, r2, r3;
+  if (__builtin_expect(fast_al16, 1)) {
+    q00 = *(const vec_short8 *)(const void *)(pix - 16);
+    q10 = *(const vec_short8 *)(const void *)(pix);
+    q01 = *(const vec_short8 *)(const void *)(pix - 16 + ystride_b);
+    q11 = *(const vec_short8 *)(const void *)(pix + ystride_b);
+    q02 = *(const vec_short8 *)(const void *)(pix - 16 + 2 * ystride_b);
+    q12 = *(const vec_short8 *)(const void *)(pix + 2 * ystride_b);
+    q03 = *(const vec_short8 *)(const void *)(pix - 16 + 3 * ystride_b);
+    q13 = *(const vec_short8 *)(const void *)(pix + 3 * ystride_b);
+    r0 = spu_shuffle(q00, q10, pat8);
+    r1 = spu_shuffle(q01, q11, pat8);
+    r2 = spu_shuffle(q02, q12, pat8);
+    r3 = spu_shuffle(q03, q13, pat8);
+  } else {
+    r0 = db_load_row8_u16(pm4);
+    r1 = db_load_row8_u16(pm4 + ys16);
+    r2 = db_load_row8_u16(pm4 + 2 * ys16);
+    r3 = db_load_row8_u16(pm4 + 3 * ys16);
+    q00 = q01 = q02 = q03 = q10 = q11 = q12 = q13 = r0;
+  }
   vec_short8 a0 = spu_shuffle(r0, r1, p16l), a1 = spu_shuffle(r0, r1, p16h);
   vec_short8 a2 = spu_shuffle(r2, r3, p16l), a3 = spu_shuffle(r2, r3, p16h);
   vec_short8 tb0 = spu_shuffle(a0, a2, p32l);
@@ -851,10 +873,29 @@ static void __attribute__((noinline, optimize("O2"))) filter_luma_v4_u16(uint8_t
   vec_short8 ob3 = spu_shuffle(out_pq2, vpq3,    pat_hh); /* [q2, q3] */
   vec_short8 e01 = spu_shuffle(ob0, ob1, t4a), e23 = spu_shuffle(ob0, ob1, t4b);
   vec_short8 f01 = spu_shuffle(ob2, ob3, t4a), f23 = spu_shuffle(ob2, ob3, t4b);
-  db_store_row6_u16(pm4,            spu_shuffle(e01, f01, pat_ll), !no_p, !no_q);
-  db_store_row6_u16(pm4 + ys16,     spu_shuffle(e01, f01, pat_hh), !no_p, !no_q);
-  db_store_row6_u16(pm4 + 2 * ys16, spu_shuffle(e23, f23, pat_ll), !no_p, !no_q);
-  db_store_row6_u16(pm4 + 3 * ys16, spu_shuffle(e23, f23, pat_hh), !no_p, !no_q);
+  vec_short8 out0 = spu_shuffle(e01, f01, pat_ll);
+  vec_short8 out1 = spu_shuffle(e01, f01, pat_hh);
+  vec_short8 out2 = spu_shuffle(e23, f23, pat_ll);
+  vec_short8 out3 = spu_shuffle(e23, f23, pat_hh);
+  if (__builtin_expect(fast_al16, 1)) {
+    if (!no_p) {
+      *(vec_short8 *)(void *)(pix - 16)                 = spu_shuffle(q00, out0, rmw_lo);
+      *(vec_short8 *)(void *)(pix - 16 + ystride_b)     = spu_shuffle(q01, out1, rmw_lo);
+      *(vec_short8 *)(void *)(pix - 16 + 2 * ystride_b) = spu_shuffle(q02, out2, rmw_lo);
+      *(vec_short8 *)(void *)(pix - 16 + 3 * ystride_b) = spu_shuffle(q03, out3, rmw_lo);
+    }
+    if (!no_q) {
+      *(vec_short8 *)(void *)(pix)                 = spu_shuffle(out0, q10, rmw_hi);
+      *(vec_short8 *)(void *)(pix + ystride_b)     = spu_shuffle(out1, q11, rmw_hi);
+      *(vec_short8 *)(void *)(pix + 2 * ystride_b) = spu_shuffle(out2, q12, rmw_hi);
+      *(vec_short8 *)(void *)(pix + 3 * ystride_b) = spu_shuffle(out3, q13, rmw_hi);
+    }
+  } else {
+    db_store_row6_u16(pm4,            out0, !no_p, !no_q);
+    db_store_row6_u16(pm4 + ys16,     out1, !no_p, !no_q);
+    db_store_row6_u16(pm4 + 2 * ys16, out2, !no_p, !no_q);
+    db_store_row6_u16(pm4 + 3 * ys16, out3, !no_p, !no_q);
+  }
 }
 
 /* ---------- 8-bit vec_short8 SIMD luma deblock (bit-exact with filter_luma_edge_4, bd_shift==0) ---------- */
