@@ -1192,7 +1192,7 @@ static void __attribute__((optimize("O3"))) mc_filter_qpel_raw(int16_t *dst_tmp,
   }
 }
 
-static void __attribute__((optimize("O3"))) mc_filter_epel_raw(int16_t *dst_tmp, const uint8_t *src_b, uint32_t src_str_b,
+static void __attribute__((optimize("O2"))) mc_filter_epel_raw(int16_t *dst_tmp, const uint8_t *src_b, uint32_t src_str_b,
                                int bd, int mx, int my, int w, int h)
 {
   const int bpp = (bd > 8) ? 2 : 1;
@@ -1610,6 +1610,35 @@ static void __attribute__((optimize("O3"))) mc_plane_finish(uint8_t *ctb_dst, in
       mc_filter_epel_raw(tmp_pred, ref_p, ref_str_b, bd, mx, my, w, h);
 
     wait_ctb_put(put_pending);
+
+    if (!wflag && bd == 8) {
+      const vec_short8 v_add16 = spu_splats((int16_t)32);
+      const vec_short8 v_z16   = spu_splats((int16_t)0);
+      const vec_short8 v_m16   = spu_splats((int16_t)255);
+      for (int y = 0; y < h; y++) {
+        const int16_t *sp = tmp_pred + y * 64;
+        uint8_t *dp = ctb_dst + (ptrdiff_t)(local_y + y) * dst_stride_px + local_x;
+        int x = 0;
+        if (x + 16 <= w && (((uintptr_t)dp) & 15u) == 0u) {
+          for (; x + 16 <= w; x += 16) {
+            vec_short8 s0 = spu_rlmaska(spu_add(*(const vec_short8 *)(const void *)(sp + x), v_add16), -6);
+            vec_short8 s1 = spu_rlmaska(spu_add(*(const vec_short8 *)(const void *)(sp + x + 8), v_add16), -6);
+            s0 = spu_sel(spu_sel(s0, v_z16, spu_cmpgt(v_z16, s0)), v_m16, spu_cmpgt(s0, v_m16));
+            s1 = spu_sel(spu_sel(s1, v_z16, spu_cmpgt(v_z16, s1)), v_m16, spu_cmpgt(s1, v_m16));
+            *(vec_uchar16 *)(void *)(dp + x) = spu_shuffle((vec_uchar16)s0, (vec_uchar16)s1, pat_pack_u8_2);
+          }
+        }
+        for (; x + 8 <= w; x += 8) {
+          vec_short8 s0 = spu_rlmaska(spu_add(*(const vec_short8 *)(const void *)(sp + x), v_add16), -6);
+          s0 = spu_sel(spu_sel(s0, v_z16, spu_cmpgt(v_z16, s0)), v_m16, spu_cmpgt(s0, v_m16));
+          vec_uchar16 pk = spu_shuffle((vec_uchar16)s0, (vec_uchar16)s0, pat_pack_u8_2);
+          memcpy(dp + x, &pk, 8);
+        }
+        for (; x < w; x++)
+          dp[x] = (uint8_t)clamp_i32((((int32_t)sp[x] + 32) >> 6), 0, 255);
+      }
+      return;
+    }
 
     if (!wflag && bd > 8 && bd <= 10) {
       const int sh = 14 - bd;
