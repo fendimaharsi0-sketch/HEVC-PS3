@@ -50,7 +50,7 @@
 #define HEVC_CELL_POOL_SLOTS 10
 #define HEVC_MB_ROUND_UP(x)  (((size_t)(x) + 0xFFFFFu) & ~(size_t)0xFFFFFu)
 #define HEVC_PITCH_ALIGN(x)  (((x) + 63) & ~63)
-#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r82 (" __DATE__ " " __TIME__ ")"
+#define HEVC_BUILD_MARKER    "HEVC-SPU-AltiVec-CELL-r83 (" __DATE__ " " __TIME__ ")"
 
 extern volatile uint32_t glw_ps3_frame_hb;
 extern volatile uint32_t glw_ps3_phase;
@@ -635,9 +635,9 @@ static int ps3_hevc_spu_recon_cb(void *opaque, const void *raw_desc)
     hd->ema_ent_us = hd->ema_ent_us ? ((hd->ema_ent_us * 3ULL + hd->last_ent_us) >> 2) : hd->last_ent_us;
     hd->ema_pix_us = hd->ema_pix_us ? ((hd->ema_pix_us * 3ULL + hd->last_pix_us) >> 2) : hd->last_pix_us;
     int cur_ent = ps3_hevc_spu_ent_count(hd->spu);
-    if (cur_ent == 2 && hd->last_ent_wpp && hd->ema_ent_us * 10ULL > hd->ema_pix_us * 13ULL) {
+    if (cur_ent == 2 && hd->last_ent_wpp && hd->ema_ent_us * 20ULL > hd->ema_pix_us * 27ULL) {
       hd->split_lo_cnt = 0;
-      if (++hd->split_hi_cnt >= 6) {
+      if (++hd->split_hi_cnt >= 12) {
         ps3_hevc_spu_set_split(hd->spu, 3);
         hd->split_hi_cnt = 0;
         hd->split_cooldown = 45;
