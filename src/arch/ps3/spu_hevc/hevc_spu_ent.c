@@ -690,7 +690,7 @@ get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
   uint32_t lps_sh = e & 0x01FE0000u;
   uint32_t vm   = s & 1u;
   uint32_t r_mps = r_hi - lps_sh;
-  uint32_t lps_mask = (uint32_t)((int32_t)(r_mps - low) >> 31);
+  uint32_t lps_mask = -(uint32_t)(low > r_mps);
   low  -= r_mps & lps_mask;
   r_hi  = lps_mask ? lps_sh : r_mps;
   uint32_t s_mps = e & 0x7Fu;
@@ -714,7 +714,7 @@ get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
 
   range -= RangeLPS;
   int r_sh = range << (CABAC_BITS + 1);
-  int lps_mask = (r_sh - low) >> 31;
+  int lps_mask = -(int)((uint32_t)low > (uint32_t)r_sh);
   low     -= r_sh & lps_mask;
   range    = lps_mask ? RangeLPS : range;
   s       ^= lps_mask;
@@ -749,7 +749,7 @@ get_cabac_reg(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
 
   range -= RangeLPS;
   int r_sh = range << (CABAC_BITS + 1);
-  lps_mask = (r_sh - low) >> 31;
+  lps_mask = -(int)((uint32_t)low > (uint32_t)r_sh);
   low     -= r_sh & lps_mask;
   range   = lps_mask ? RangeLPS : range;
   s       ^= lps_mask;
@@ -2110,7 +2110,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "rotqby $57, %[sv], $56\n\t"
             "rotmi  $66, %[r_hi], -15\n\t"
             "and    $66, $66, $74\n\t"
-            "shli   $67, $57, 1\n\t"
+            "a      $67, $57, $57\n\t"
             "andi   $67, $67, 252\n\t"
             "or     $58, $66, $67\n\t"
             ".p2align 3\n"
@@ -2143,13 +2143,9 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "lnop\n\t"
             "andi   $69, $65, 127\n\t"                  /* s_mps */
             "lnop\n\t"
-            "sf     $70, %[low], $68\n\t"               /* diff */
-            "lnop\n\t"
-            "andi   $67, $67, 127\n\t"                  /* s_lps */
-            "lnop\n\t"
-            "rotmai $70, $70, -31\n\t"                  /* lm */
+            "clgt   $70, %[low], $68\n\t"                /* lm */
             "hbrr   .Lsig_br_%=, .Lsig_loop_%= \n\t"
-            "nop    127\n\t"
+            "andi   $67, $67, 127\n\t"                  /* s_lps */
             "lnop\n\t"
             "selb   %[r_hi], $68, $66, $70\n\t"         /* r_hi */
             "lnop\n\t"
@@ -2175,7 +2171,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "lnop\n\t"
             "and    $66, $66, $74\n\t"                  /* r_bin */
             "lnop\n\t"
-            "shli   $67, $57, 1\n\t"                    /* s_off */
+            "a      $67, $57, $57\n\t"                  /* s_off */
             "lnop\n\t"
             "xor    $68, $59, $70\n\t"                  /* tb */
             "lnop\n\t"
@@ -2220,7 +2216,8 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "brnz   %[cnt], .Lsig_loop_%= \n\t"
             "br     .Lsig_done_%= \n"
             ".Lsig_slide_%=:\n\t"
-            "il     %[need_refill], 1\n"
+            "il     %[need_refill], 1\n\t"
+            ".p2align 3\n"
             ".Lsig_done_%=:"
             : [r_hi] "+r" (r_hi), [low] "+r" (low), [sv] "+r" (sv),
               [sc_cur] "+r" (sc_cur), [cnt] "+r" (cnt), [sig_mask] "+r" (sig_mask),
@@ -2335,7 +2332,7 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "rotqby $57, %[gv], %[idx4]\n\t"
             "rotmi  $66, %[r_hi], -15\n\t"
             "and    $66, $66, $74\n\t"
-            "shli   $67, $57, 1\n\t"
+            "a      $67, $57, $57\n\t"
             "andi   $67, $67, 252\n\t"
             "or     $58, $66, $67\n\t"
             ".p2align 3\n"
@@ -2368,13 +2365,9 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "lnop\n\t"
             "andi   $69, $65, 127\n\t"                  /* s_mps */
             "lnop\n\t"
-            "sf     $70, %[low], $68\n\t"               /* diff */
-            "lnop\n\t"
-            "andi   $67, $67, 127\n\t"                  /* s_lps */
-            "lnop\n\t"
-            "rotmai $70, $70, -31\n\t"                  /* lm */
+            "clgt   $70, %[low], $68\n\t"                /* lm */
             "hbrr   .Lg1_br_%=, .Lg1_loop_%= \n\t"
-            "nop    127\n\t"
+            "andi   $67, $67, 127\n\t"                  /* s_lps */
             "lnop\n\t"
             "selb   %[r_hi], $68, $66, $70\n\t"         /* r_hi */
             "lnop\n\t"
@@ -2414,13 +2407,10 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "lnop\n\t"
             "nop    127\n\t"
             "lnop\n\t"
-            "shli   $67, $57, 1\n\t"                    /* s_off */
-            "lnop\n\t"
-            "nop    127\n\t"
+            "a      $67, $57, $57\n\t"                  /* s_off */
             "lnop\n\t"
             "andi   $67, $67, 252\n\t"                  /* s_off */
             "lnop\n\t"
-            "nop    127\n\t"
             "brhz   %[low], .Lg1_refill_%= \n\t"
             "or     $58, $66, $67\n\t"
             ".Lg1_br_%=:\n\t"
@@ -2457,7 +2447,8 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "brnz   %[cnt], .Lg1_loop_%= \n\t"
             "br     .Lg1_done_%= \n"
             ".Lg1_slide_%=:\n\t"
-            "il     %[need_refill], 1\n"
+            "il     %[need_refill], 1\n\t"
+            ".p2align 3\n"
             ".Lg1_done_%=:"
             : [r_hi] "+r" (r_hi), [low] "+r" (low), [gv] "+r" (gv),
               [idx4] "+r" (idx4), [cnt] "+r" (cnt), [bit_shl] "+r" (bit_shl),
