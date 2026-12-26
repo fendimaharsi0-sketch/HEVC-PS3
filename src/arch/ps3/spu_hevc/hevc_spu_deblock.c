@@ -59,8 +59,8 @@ static uint32_t ls_db_atomic[32]                      __attribute__((aligned(128
  * hevc_spu_sao_src (10,880 B) layout during deblock:
  *   [0..8,704)   cached-mode bs rows / uncached row scratch / fused V-bs rows
  *   [8,704..10,880) pcm rows (2 x 1,088 B, always live) */
-extern uint8_t hevc_spu_sao_src[];
-extern uint8_t hevc_spu_sao_dst[];
+extern uint8_t hevc_spu_sao_src[] __attribute__((aligned(16)));
+extern uint8_t hevc_spu_sao_dst[] __attribute__((aligned(16)));
 #define ls_bs0      (hevc_spu_sao_src + 0)
 #define ls_bs1      (hevc_spu_sao_src + 1088)
 #define ls_qp_prev  ((int8_t *)(hevc_spu_sao_src + 2176))
@@ -1192,7 +1192,7 @@ static void __attribute__((noinline, optimize("O2"))) filter_luma_v4_u8(uint8_t 
 }
 #endif
 
-static void __attribute__((noinline, noclone)) filter_chroma_edge_4(uint8_t *pix, int xstride, int ystride,
+static void __attribute__((noinline, optimize("Os"))) filter_chroma_edge_4_scalar(uint8_t *pix, int xstride, int ystride,
                                         int pshift, int bd_shift, int max_pix,
                                         const int tc_8[2],
                                         const uint8_t no_p[2], const uint8_t no_q[2])
@@ -1220,6 +1220,130 @@ static void __attribute__((noinline, noclone)) filter_chroma_edge_4(uint8_t *pix
     if (!nq)
       db_store4(base, pshift, xstride, ystride,  0, spu_clip_s32(spu_sub(vq0, v_delta), v_zero, v_max));
   }
+}
+
+static void __attribute__((noinline, noclone, optimize("O2"))) filter_chroma_edge_4(uint8_t *pix, int xstride, int ystride,
+                                        int pshift, int bd_shift, int max_pix,
+                                        const int tc_8[2],
+                                        const uint8_t no_p[2], const uint8_t no_q[2])
+{
+#ifdef __SPU__
+  const int tc0 = tc_8[0] << bd_shift;
+  const int tc1 = tc_8[1] << bd_shift;
+  if (tc0 <= 0 && tc1 <= 0)
+    return;
+
+  const vec_short8 v_z16   = spu_splats((int16_t)0);
+  const vec_short8 v_max16 = spu_splats((int16_t)max_pix);
+  const vec_short8 v4_16   = spu_splats((int16_t)4);
+  const vec_short8 v_b16   = spu_splats((int16_t)16384);
+  const vec_short8 v_b2k   = spu_splats((int16_t)2048);
+
+  /* Fast SIMD horizontal chroma edge (8 pixels wide: j=0 in lanes 0..3, j=1 in lanes 4..7) */
+  if (ystride == (1 << pshift)) {
+    const int wp0 = (!no_p[0] && tc0 > 0);
+    const int wp1 = (!no_p[1] && tc1 > 0);
+    const int wq0 = (!no_q[0] && tc0 > 0);
+    const int wq1 = (!no_q[1] && tc1 > 0);
+    if (!wp0 && !wp1 && !wq0 && !wq1)
+      return;
+    const int a_ok = (pshift == 1) ? (((uintptr_t)pix & 15u) == 0u) : (((uintptr_t)pix & 7u) == 0u);
+    if (a_ok) {
+      vec_short8 vp1, vp0, vq0, vq1;
+      if (pshift == 1) {
+        vp1 = *(const vec_short8 *)(const void *)(pix - 2 * xstride);
+        vp0 = *(const vec_short8 *)(const void *)(pix - xstride);
+        vq0 = *(const vec_short8 *)(const void *)pix;
+        vq1 = *(const vec_short8 *)(const void *)(pix + xstride);
+      } else {
+        vp1 = db_load_row8_u8(pix - 2 * xstride);
+        vp0 = db_load_row8_u8(pix - xstride);
+        vq0 = db_load_row8_u8(pix);
+        vq1 = db_load_row8_u8(pix + xstride);
+      }
+      const vec_short8 vtc  = (vec_short8){ (int16_t)tc0, (int16_t)tc0, (int16_t)tc0, (int16_t)tc0,
+                                            (int16_t)tc1, (int16_t)tc1, (int16_t)tc1, (int16_t)tc1 };
+      const vec_short8 vntc = spu_sub(v_z16, vtc);
+      const vec_short8 vnum = spu_add(spu_add(spu_sl(spu_sub(vq0, vp0), 2), spu_sub(vp1, vq1)), v4_16);
+      const vec_short8 vraw = spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(vnum, v_b16), -3), v_b2k);
+      const vec_short8 vd   = db_clip_s16(vraw, vntc, vtc);
+      if (wp0 || wp1) {
+        const vec_short8 op0 = db_clip_s16(spu_add(vp0, vd), v_z16, v_max16);
+        if (pshift == 1) {
+          const uint16_t m0 = wp0 ? 0xFFFFu : 0u;
+          const uint16_t m1 = wp1 ? 0xFFFFu : 0u;
+          const vec_ushort8 mk = (vec_ushort8){ m0, m0, m0, m0, m1, m1, m1, m1 };
+          *(vec_short8 *)(void *)(pix - xstride) = spu_sel(vp0, op0, mk);
+        } else {
+          db_store_row8_u8_al8(pix - xstride, op0, wp0, wp1);
+        }
+      }
+      if (wq0 || wq1) {
+        const vec_short8 oq0 = db_clip_s16(spu_sub(vq0, vd), v_z16, v_max16);
+        if (pshift == 1) {
+          const uint16_t m0 = wq0 ? 0xFFFFu : 0u;
+          const uint16_t m1 = wq1 ? 0xFFFFu : 0u;
+          const vec_ushort8 mk = (vec_ushort8){ m0, m0, m0, m0, m1, m1, m1, m1 };
+          *(vec_short8 *)(void *)pix = spu_sel(vq0, oq0, mk);
+        } else {
+          db_store_row8_u8_al8(pix, oq0, wq0, wq1);
+        }
+      }
+      return;
+    }
+  }
+
+  /* Fast SIMD vertical chroma edge (4 rows tall, 16-byte aligned 10-bit pix: j=0 only) */
+  if (pshift == 1 && xstride == 2 && tc1 == 0 && (((uintptr_t)pix & 15u) == 0u)) {
+    const int wp = !no_p[0];
+    const int wq = !no_q[0];
+    if (!wp && !wq)
+      return;
+    vec_short8 a0 = *(const vec_short8 *)(const void *)(pix - 16);
+    vec_short8 b0 = *(const vec_short8 *)(const void *)(pix);
+    vec_short8 a1 = *(const vec_short8 *)(const void *)(pix - 16 + ystride);
+    vec_short8 b1 = *(const vec_short8 *)(const void *)(pix + ystride);
+    vec_short8 a2 = *(const vec_short8 *)(const void *)(pix - 16 + 2 * ystride);
+    vec_short8 b2 = *(const vec_short8 *)(const void *)(pix + 2 * ystride);
+    vec_short8 a3 = *(const vec_short8 *)(const void *)(pix - 16 + 3 * ystride);
+    vec_short8 b3 = *(const vec_short8 *)(const void *)(pix + 3 * ystride);
+    static const vec_uchar16 sh_r01 = { 12,13, 14,15, 28,29, 30,31, 16,17, 18,19, 16,17, 18,19 };
+    static const vec_uchar16 sh_p10 = {  0, 1,  4, 5, 16,17, 20,21,  2, 3,  6, 7, 18,19, 22,23 };
+    static const vec_uchar16 sh_b01 = {  0, 1,  2, 3, 16,17, 18,19,  0, 1,  2, 3, 16,17, 18,19 };
+    static const vec_uchar16 sh_dup_hi = { 8, 9, 10,11, 12,13, 14,15,  8, 9, 10,11, 12,13, 14,15 };
+    vec_short8 pa01 = spu_shuffle(a0, a1, sh_r01);
+    vec_short8 pa23 = spu_shuffle(a2, a3, sh_r01);
+    vec_short8 qb01 = spu_shuffle(b0, b1, sh_b01);
+    vec_short8 qb23 = spu_shuffle(b2, b3, sh_b01);
+    vec_short8 p10  = spu_shuffle(pa01, pa23, sh_p10);
+    vec_short8 q01  = spu_shuffle(qb01, qb23, sh_p10);
+    vec_short8 vp1  = p10;
+    vec_short8 vp0  = spu_shuffle(p10, p10, sh_dup_hi);
+    vec_short8 vq0  = q01;
+    vec_short8 vq1  = spu_shuffle(q01, q01, sh_dup_hi);
+    const vec_short8 vtc  = spu_splats((int16_t)tc0);
+    const vec_short8 vntc = spu_sub(v_z16, vtc);
+    const vec_short8 vnum = spu_add(spu_add(spu_sl(spu_sub(vq0, vp0), 2), spu_sub(vp1, vq1)), v4_16);
+    const vec_short8 vraw = spu_sub((vec_short8)spu_rlmask((vec_ushort8)spu_add(vnum, v_b16), -3), v_b2k);
+    const vec_short8 vd   = db_clip_s16(vraw, vntc, vtc);
+    if (wp) {
+      const vec_short8 op0 = db_clip_s16(spu_add(vp0, vd), v_z16, v_max16);
+      *(vec_short8 *)(void *)(pix - 16)               = spu_insert(spu_extract(op0, 0), a0, 7);
+      *(vec_short8 *)(void *)(pix - 16 + ystride)     = spu_insert(spu_extract(op0, 1), a1, 7);
+      *(vec_short8 *)(void *)(pix - 16 + 2 * ystride) = spu_insert(spu_extract(op0, 2), a2, 7);
+      *(vec_short8 *)(void *)(pix - 16 + 3 * ystride) = spu_insert(spu_extract(op0, 3), a3, 7);
+    }
+    if (wq) {
+      const vec_short8 oq0 = db_clip_s16(spu_sub(vq0, vd), v_z16, v_max16);
+      *(vec_short8 *)(void *)(pix)               = spu_insert(spu_extract(oq0, 0), b0, 0);
+      *(vec_short8 *)(void *)(pix + ystride)     = spu_insert(spu_extract(oq0, 1), b1, 0);
+      *(vec_short8 *)(void *)(pix + 2 * ystride) = spu_insert(spu_extract(oq0, 2), b2, 0);
+      *(vec_short8 *)(void *)(pix + 3 * ystride) = spu_insert(spu_extract(oq0, 3), b3, 0);
+    }
+    return;
+  }
+#endif
+  filter_chroma_edge_4_scalar(pix, xstride, ystride, pshift, bd_shift, max_pix, tc_8, no_p, no_q);
 }
 
 /* Load a horizontal stripe of `rows` lines starting at (x_start, y_start) into ls_pix */
@@ -1870,20 +1994,31 @@ void __attribute__((optimize("O2"))) hevc_spu_deblock_vh(const hevc_spu_job_t *j
         j->deblock_ea + (uint64_t)y_ctb * db_bytes, db_bytes, SPU_DMA_TAG);
     memcpy(ls_db, db_raw, db_bytes);
 
-    /* Top 4 luma rows of this stripe belong to the previous CTB row and use its
-     * deblock tc/beta offsets (the horizontal pass still uses this row's). */
-    hevc_spu_deblock_ctb_t db_prev[64];
-    if (y0 > 0) {
-      uint8_t *raw = spu_dma_get_unaligned(ls_dma,
-          j->deblock_ea + (uint64_t)(y_ctb - 1u) * db_bytes, db_bytes, SPU_DMA_TAG);
-      memcpy(db_prev, raw, db_bytes);
-    }
-
     const uint8_t *vbs[20];
     const uint8_t *hbs[16];
     const int8_t  *qps[12];
     int y_bs_start = 0, y_qp_start = 0;
     db_prefetch_fused(j, y0, y_end, y_bot, vbs, hbs, qps, &y_bs_start, &y_qp_start);
+
+    /* Top 4 luma rows (and top 4 chroma rows) of this stripe belong to the previous CTB row
+     * and use its deblock tc/beta offsets. Fetch lazily only if any V-edge in [y_top..y0-1]
+     * (or chroma [y0-8..y0-1]) is non-zero. */
+    hevc_spu_deblock_ctb_t db_prev[64];
+    if (y0 > 0) {
+      int need_prev = 0;
+      const int y_p_top = (j->chroma_format_idc && y0 >= 8) ? (y0 - 8) : y_top;
+      for (int y = y_p_top; y < y0 && !need_prev; y += 4) {
+        const uint8_t *bs_p = vbs[(y - y_bs_start) >> 2];
+        for (int x = 8; x < width; x += 8) {
+          if (bs_p[x >> 2]) { need_prev = 1; break; }
+        }
+      }
+      if (need_prev) {
+        uint8_t *raw = spu_dma_get_unaligned(ls_dma,
+            j->deblock_ea + (uint64_t)(y_ctb - 1u) * db_bytes, db_bytes, SPU_DMA_TAG);
+        memcpy(db_prev, raw, db_bytes);
+      }
+    }
 
     /* ---- Luma ---- */
     for (int xb = 0; xb < width; xb += CHUNK_W) {

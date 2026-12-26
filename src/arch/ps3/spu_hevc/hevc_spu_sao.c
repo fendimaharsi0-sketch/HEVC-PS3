@@ -50,8 +50,8 @@ uint8_t hevc_spu_sao_src[SAO_LS_ROWS * SAO_LS_STRIDE] __attribute__((aligned(16)
 uint8_t hevc_spu_sao_dst[SAO_LS_ROWS * SAO_LS_STRIDE] __attribute__((aligned(16)));
 
 /* Reuse Deblock LS arena (`41,472` B + `8,256` B DMA) when SAO is active */
-extern uint8_t hevc_spu_ls_pix[];
-extern uint8_t hevc_spu_ls_dma[];
+extern uint8_t hevc_spu_ls_pix[] __attribute__((aligned(16)));
+extern uint8_t hevc_spu_ls_dma[] __attribute__((aligned(16)));
 #define SAO_TILE_ATTR __attribute__((noinline))
 #endif
 
