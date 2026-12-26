@@ -32,6 +32,19 @@
 #define SAO_LS_STRIDE  160 /* Bytes per row in LS tile: 16 left pad + up to 65*2 + pad, multiple of 16 */
 #define SAO_LS_ROWS    68  /* 1 top border + 64 CTB rows + 1 bottom border + 2 pad */
 
+#ifdef HEVC_SAO_ENT
+/* Reuse Entropy SPE scratch union (zero extra .bss) */
+extern void hevc_ent_get_sao_arenas(uint8_t **src, uint8_t **dst, uint8_t **pix, uint8_t **dma);
+static uint8_t *ent_sao_src;
+static uint8_t *ent_sao_dst;
+static uint8_t *ent_sao_pix;
+static uint8_t *ent_sao_dma;
+#define hevc_spu_sao_src ent_sao_src
+#define hevc_spu_sao_dst ent_sao_dst
+#define hevc_spu_ls_pix  ent_sao_pix
+#define hevc_spu_ls_dma  ent_sao_dma
+#define SAO_TILE_ATTR __attribute__((noinline, optimize("O2")))
+#else
 /* Shared SPU scratch buffers for SAO and RSX Pack passes (~21.7 KB) */
 uint8_t hevc_spu_sao_src[SAO_LS_ROWS * SAO_LS_STRIDE] __attribute__((aligned(16)));
 uint8_t hevc_spu_sao_dst[SAO_LS_ROWS * SAO_LS_STRIDE] __attribute__((aligned(16)));
@@ -39,6 +52,8 @@ uint8_t hevc_spu_sao_dst[SAO_LS_ROWS * SAO_LS_STRIDE] __attribute__((aligned(16)
 /* Reuse Deblock LS arena (`41,472` B + `8,256` B DMA) when SAO is active */
 extern uint8_t hevc_spu_ls_pix[];
 extern uint8_t hevc_spu_ls_dma[];
+#define SAO_TILE_ATTR __attribute__((noinline))
+#endif
 
 #define ls_row_dma   hevc_spu_ls_dma
 #define ls_hb_top    (hevc_spu_ls_pix)
@@ -139,7 +154,7 @@ static void compute_sao_edges(const hevc_spu_job_t *j, int rx, int ry, uint8_t e
   }
 }
 
-static void __attribute__((noinline)) sao_band_filter_tile(int w, int h, int pshift, int bit_depth,
+static void SAO_TILE_ATTR sao_band_filter_tile(int w, int h, int pshift, int bit_depth,
                                  const int16_t offset_val[5], uint8_t band_position)
 {
   const int max_pix = (1 << bit_depth) - 1;
@@ -239,7 +254,7 @@ static void __attribute__((noinline)) sao_band_filter_tile(int w, int h, int psh
  * with column `0` placed at byte offset 16 so neighbor reads at `x = -1`
  * stay inside the 16-byte padded row.
  */
-static void __attribute__((noinline)) sao_edge_filter_tile(int w, int h, int pshift, int bit_depth,
+static void SAO_TILE_ATTR sao_edge_filter_tile(int w, int h, int pshift, int bit_depth,
                                  const int16_t offset_val[5], uint8_t eo,
                                  const uint8_t edges[4])
 {
@@ -612,6 +627,9 @@ static void store_sao_tile(const hevc_spu_job_t *j, int c_idx, int x_p, int y_p,
 
 void __attribute__((optimize("O2"))) hevc_spu_sao_rows(const hevc_spu_job_t *j)
 {
+#ifdef HEVC_SAO_ENT
+  hevc_ent_get_sao_arenas(&ent_sao_src, &ent_sao_dst, &ent_sao_pix, &ent_sao_dma);
+#endif
   const int pshift   = (int)j->pixel_shift;
   const int ctb_size = 1 << j->log2_ctb_size;
   const int ctb_w    = (int)j->ctb_width;

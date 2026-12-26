@@ -386,9 +386,9 @@ static const uint8_t ent_diag_scan8x8_inv[8][8] = {
 #define ENT_MAX_PU_W   512u
 #define ENT_MAX_CB_W   256u
 #define ENT_MAX_CTB_W   64u
-#define ENT_REC_CHUNK  8192u
-#define ENT_BS_WIN     16384u
-#define ENT_BS_GUARD   2048u
+#define ENT_REC_CHUNK  4096u
+#define ENT_BS_WIN     8192u
+#define ENT_BS_GUARD   1024u
 
 #ifdef ENT_HOST_TLS
 #define ENT_PRIV static __thread
@@ -396,15 +396,41 @@ static const uint8_t ent_diag_scan8x8_inv[8][8] = {
 #define ENT_PRIV static
 #endif
 
-ENT_PRIV uint8_t  ls_bs[ENT_BS_WIN + 128]      __attribute__((aligned(128)));
-ENT_PRIV uint8_t  ls_rec[2][ENT_REC_CHUNK]     __attribute__((aligned(128)));
-ENT_PRIV uint8_t  ls_dma_scr[4096]             __attribute__((aligned(128)));
+ENT_PRIV union {
+  struct {
+    uint8_t bs[ENT_BS_WIN + 128];
+    uint8_t rec[2][ENT_REC_CHUNK];
+    uint8_t dma_scr[4096];
+    hevc_ent_mvf_t top_mvf[ENT_MAX_PU_W];
+    hevc_ent_mvf_t col_mvf[ENT_MAX_PU_W + 4];
+    hevc_ent_mvf_t ctb_mvf[16][16];
+    uint8_t row_vbs[16][ENT_MAX_PU_W];
+    uint8_t row_hbs[16][ENT_MAX_PU_W];
+    int8_t  row_qp[8][ENT_MAX_CB_W];
+    uint8_t row_pcm[16][ENT_MAX_PU_W];
+    hevc_ent_mvf_t row_col16[4][128];
+    hevc_spu_sao_ctb_t top_sao[ENT_MAX_CTB_W];
+    hevc_spu_sao_ctb_t row_sao[ENT_MAX_CTB_W];
+  } ent;
+  uint8_t raw[71488]; /* 10880 (sao_src) + 10880 (sao_dst) + 41472 (ls_pix) + 8256 (ls_dma) */
+} ent_ws __attribute__((aligned(128)));
 
-ENT_PRIV hevc_ent_mvf_t ls_top_mvf[ENT_MAX_PU_W]  __attribute__((aligned(16)));
+#define ls_bs        (ent_ws.ent.bs)
+#define ls_rec       (ent_ws.ent.rec)
+#define ls_dma_scr   (ent_ws.ent.dma_scr)
+#define ls_top_mvf   (ent_ws.ent.top_mvf)
+#define ls_col_mvf   (ent_ws.ent.col_mvf)
+#define ls_ctb_mvf   (ent_ws.ent.ctb_mvf)
+#define ls_row_vbs   (ent_ws.ent.row_vbs)
+#define ls_row_hbs   (ent_ws.ent.row_hbs)
+#define ls_row_qp    (ent_ws.ent.row_qp)
+#define ls_row_pcm   (ent_ws.ent.row_pcm)
+#define ls_row_col16 (ent_ws.ent.row_col16)
+#define ls_top_sao   (ent_ws.ent.top_sao)
+#define ls_row_sao   (ent_ws.ent.row_sao)
+
 ENT_PRIV hevc_ent_mvf_t ls_left_mvf[16]           __attribute__((aligned(16)));
-ENT_PRIV hevc_ent_mvf_t ls_ctb_mvf[16][16]        __attribute__((aligned(16)));
 ENT_PRIV hevc_ent_mvf_t ls_tl_mvf                 __attribute__((aligned(16)));
-ENT_PRIV hevc_ent_mvf_t ls_col_mvf[ENT_MAX_PU_W + 4]  __attribute__((aligned(16)));
 
 ENT_PRIV uint8_t ls_top_ipm[ENT_MAX_PU_W];
 ENT_PRIV uint8_t ls_left_ipm[16];
@@ -429,15 +455,6 @@ ENT_PRIV uint8_t ls_ctb_skip[8][8];
 ENT_PRIV uint8_t ls_top_ctd[ENT_MAX_CB_W];
 ENT_PRIV uint8_t ls_left_ctd[8];
 ENT_PRIV uint8_t ls_ctb_ctd[8][8];
-
-ENT_PRIV uint8_t ls_row_vbs[16][ENT_MAX_PU_W]   __attribute__((aligned(16)));
-ENT_PRIV uint8_t ls_row_hbs[16][ENT_MAX_PU_W]   __attribute__((aligned(16)));
-ENT_PRIV int8_t  ls_row_qp[8][ENT_MAX_CB_W]     __attribute__((aligned(16)));
-ENT_PRIV uint8_t ls_row_pcm[16][ENT_MAX_PU_W]   __attribute__((aligned(16)));
-ENT_PRIV hevc_ent_mvf_t ls_row_col16[4][128]    __attribute__((aligned(16)));
-
-ENT_PRIV hevc_spu_sao_ctb_t     ls_top_sao[ENT_MAX_CTB_W]  __attribute__((aligned(16)));
-ENT_PRIV hevc_spu_sao_ctb_t     ls_row_sao[ENT_MAX_CTB_W]  __attribute__((aligned(16)));
 ENT_PRIV hevc_spu_deblock_ctb_t ls_row_db[ENT_MAX_CTB_W]   __attribute__((aligned(16)));
 ENT_PRIV hevc_spu_ctu_entry_t   ls_row_ctu[ENT_MAX_CTB_W]  __attribute__((aligned(16)));
 
@@ -665,6 +682,30 @@ static inline __attribute__((always_inline)) int
 get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
                    uint8_t * __restrict__ state)
 {
+#if defined(__SPU__)
+  uint32_t s    = *state;
+  uint32_t r_hi = (uint32_t)(*p_range) << 17;
+  uint32_t low  = (uint32_t)(*p_low);
+  uint32_t e    = ent_cabac_p[(r_hi >> 23) & 3u][s >> 1];
+  uint32_t lps_sh = e & 0x01FE0000u;
+  uint32_t vm   = s & 1u;
+  uint32_t r_mps = r_hi - lps_sh;
+  uint32_t lps_mask = (uint32_t)((int32_t)(r_mps - low) >> 31);
+  low  -= r_mps & lps_mask;
+  r_hi  = lps_mask ? lps_sh : r_mps;
+  uint32_t s_mps = e & 0x7Fu;
+  uint32_t s_lps = (e >> 8) & 0x7Fu;
+  *state = (uint8_t)((lps_mask ? s_lps : s_mps) ^ vm);
+  int bit = (int)((vm ^ lps_mask) & 1u);
+  int shift = __builtin_clz(r_hi) - 6;
+  r_hi <<= shift;
+  low  <<= shift;
+  if (__builtin_expect(!(low & CABAC_MASK), 0))
+    low = (uint32_t)ent_cabac_refill2_fast(&gs.cc, (int32_t)low);
+  *p_range = (int32_t)(r_hi >> 17);
+  *p_low   = (int32_t)low;
+  return bit;
+#else
   int s = *state;
   int32_t range = *p_range;
   int32_t low   = *p_low;
@@ -680,9 +721,7 @@ get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
   *state   = tbl[H264_MLPS_STATE_OFFSET + 128 + s];
   int bit  = s & 1;
 
-#if defined(__SPU__)
-  int shift = __builtin_clz((unsigned)range) - 23;
-#elif defined(__GNUC__)
+#if defined(__GNUC__)
   int shift = (range > 0) ? (__builtin_clz((unsigned)range) - 23) : 9;
 #else
   int shift = tbl[H264_NORM_SHIFT_OFFSET + range];
@@ -694,6 +733,7 @@ get_cabac_reg_fast(int32_t * __restrict__ p_low, int32_t * __restrict__ p_range,
   *p_range = range;
   *p_low   = low;
   return bit;
+#endif
 }
 
 static inline __attribute__((always_inline)) int
@@ -2135,13 +2175,13 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "lnop\n\t"
             "and    $66, $66, $74\n\t"                  /* r_bin */
             "lnop\n\t"
-            "xor    $68, $59, $70\n\t"                  /* tb */
-            "lnop\n\t"
             "shli   $67, $57, 1\n\t"                    /* s_off */
             "lnop\n\t"
-            "andi   $68, $68, 1\n\t"                    /* tb */
+            "xor    $68, $59, $70\n\t"                  /* tb */
             "lnop\n\t"
             "andi   $67, $67, 252\n\t"                  /* s_off */
+            "lnop\n\t"
+            "andi   $68, $68, 1\n\t"                    /* tb */
             "lnop\n\t"
             "or     $58, $66, $67\n\t"
             "brhz   %[low], .Lsig_refill_%= \n\t"
@@ -2374,13 +2414,13 @@ ent_residual_coding(int x0, int y0, int log2_tr_sz, enum ScanType scan_idx, int 
             "lnop\n\t"
             "nop    127\n\t"
             "lnop\n\t"
-            "nop    127\n\t"
-            "lnop\n\t"
             "shli   $67, $57, 1\n\t"                    /* s_off */
             "lnop\n\t"
             "nop    127\n\t"
             "lnop\n\t"
             "andi   $67, $67, 252\n\t"                  /* s_off */
+            "lnop\n\t"
+            "nop    127\n\t"
             "brhz   %[low], .Lg1_refill_%= \n\t"
             "or     $58, $66, $67\n\t"
             ".Lg1_br_%=:\n\t"
@@ -3639,8 +3679,16 @@ int hevc_spu_ent_run(const hevc_ent_job_t *j)
 #ifndef HEVC_ENT_HOST_TEST
 void hevc_ent_get_pack_arenas(uint8_t **pix, uint8_t **src, uint8_t **dst)
 {
-  *pix = ls_bs;      /* 16,512 B >= 16,384 B (2 x 8192 B) */
-  *src = ls_rec[0];  /*  8,192 B >=  8,192 B (2 x 4096 B) */
-  *dst = ls_rec[1];  /*  8,192 B >=  4,352 B (2 x 2176 B) */
+  *pix = ent_ws.raw;          /* 16,384 B (2 x 8192 B) */
+  *src = ent_ws.raw + 16384;  /*  8,192 B (2 x 4096 B) */
+  *dst = ent_ws.raw + 24576;  /*  4,352 B (2 x 2176 B) */
+}
+
+void hevc_ent_get_sao_arenas(uint8_t **src, uint8_t **dst, uint8_t **pix, uint8_t **dma)
+{
+  *src = ent_ws.raw;                       /* 10,880 B */
+  *dst = ent_ws.raw + 10880;               /* 10,880 B */
+  *pix = ent_ws.raw + 21760;               /* 41,472 B */
+  *dma = ent_ws.raw + 21760 + 41472;       /*  8,256 B */
 }
 #endif

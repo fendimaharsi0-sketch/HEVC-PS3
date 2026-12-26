@@ -2646,42 +2646,82 @@ static void __attribute__((optimize("O3"))) spu_exec_intra(uint8_t *ctb_dst, int
   int32_t *ftop  = work + 204 + 1;
   int32_t *ref_tmp = work + 272 + size;
 
-  if (cand_ul)
-    top[-1] = left[-1] = intra_read_nb(ctb_dst, stride_px, bd, top_row, left_col, bx, by, -1, -1);
-  if (cand_up) {
-    for (int i = 0; i < size; i++)
-      top[i] = intra_read_nb(ctb_dst, stride_px, bd, top_row, left_col, bx, by, i, -1);
-  }
-  if (cand_ur) {
-    int tr = (int)rec->tr_size;
-    if (tr > size) tr = size;
-    if (tr > 0) {
-      for (int i = 0; i < tr; i++)
-        top[size + i] = intra_read_nb(ctb_dst, stride_px, bd, top_row, left_col, bx, by, size + i, -1);
-      int32_t ext = top[size + tr - 1];
-      for (int i = tr; i < size; i++)
-        top[size + i] = ext;
-    } else {
-      int32_t ext = top[size - 1];
-      for (int i = 0; i < size; i++) top[size + i] = ext;
+  if (bd == 8) {
+    const uint8_t *up_row = (by > 0) ? (ctb_dst + (ptrdiff_t)(by - 1) * stride_px + bx) : (top_row + 1 + bx);
+    const uint8_t *lf_col = (bx > 0) ? (ctb_dst + (ptrdiff_t)by * stride_px + (bx - 1)) : (left_col + 1 + by);
+    const ptrdiff_t lf_step = (bx > 0) ? stride_px : 1;
+    if (cand_ul)
+      top[-1] = left[-1] = (bx > 0 && by > 0) ? ctb_dst[(ptrdiff_t)(by - 1) * stride_px + (bx - 1)]
+                         : (by == 0 ? top_row[bx] : left_col[by]);
+    if (cand_up) {
+      for (int i = 0; i < size; i++) top[i] = up_row[i];
     }
-  }
-  if (cand_left) {
-    for (int i = 0; i < size; i++)
-      left[i] = intra_read_nb(ctb_dst, stride_px, bd, top_row, left_col, bx, by, -1, i);
-  }
-  if (cand_bl) {
-    int bl = (int)rec->bl_size;
-    if (bl > size) bl = size;
-    if (bl > 0) {
-      for (int i = 0; i < bl; i++)
-        left[size + i] = intra_read_nb(ctb_dst, stride_px, bd, top_row, left_col, bx, by, -1, size + i);
-      int32_t ext = left[size + bl - 1];
-      for (int i = bl; i < size; i++)
-        left[size + i] = ext;
-    } else {
-      int32_t ext = left[size - 1];
-      for (int i = 0; i < size; i++) left[size + i] = ext;
+    if (cand_ur) {
+      int tr = (int)rec->tr_size;
+      if (tr > size) tr = size;
+      if (tr > 0) {
+        for (int i = 0; i < tr; i++) top[size + i] = up_row[size + i];
+        int32_t ext = top[size + tr - 1];
+        for (int i = tr; i < size; i++) top[size + i] = ext;
+      } else {
+        int32_t ext = top[size - 1];
+        for (int i = 0; i < size; i++) top[size + i] = ext;
+      }
+    }
+    if (cand_left) {
+      for (int i = 0; i < size; i++) left[i] = lf_col[(ptrdiff_t)i * lf_step];
+    }
+    if (cand_bl) {
+      int bl = (int)rec->bl_size;
+      if (bl > size) bl = size;
+      if (bl > 0) {
+        for (int i = 0; i < bl; i++) left[size + i] = lf_col[(ptrdiff_t)(size + i) * lf_step];
+        int32_t ext = left[size + bl - 1];
+        for (int i = bl; i < size; i++) left[size + i] = ext;
+      } else {
+        int32_t ext = left[size - 1];
+        for (int i = 0; i < size; i++) left[size + i] = ext;
+      }
+    }
+  } else {
+    const uint16_t *dst16 = (const uint16_t *)(const void *)ctb_dst;
+    const uint16_t *top16 = (const uint16_t *)(const void *)top_row;
+    const uint16_t *lft16 = (const uint16_t *)(const void *)left_col;
+    const uint16_t *up_row = (by > 0) ? (dst16 + (ptrdiff_t)(by - 1) * stride_px + bx) : (top16 + 1 + bx);
+    const uint16_t *lf_col = (bx > 0) ? (dst16 + (ptrdiff_t)by * stride_px + (bx - 1)) : (lft16 + 1 + by);
+    const ptrdiff_t lf_step = (bx > 0) ? stride_px : 1;
+    if (cand_ul)
+      top[-1] = left[-1] = (bx > 0 && by > 0) ? dst16[(ptrdiff_t)(by - 1) * stride_px + (bx - 1)]
+                         : (by == 0 ? top16[bx] : lft16[by]);
+    if (cand_up) {
+      for (int i = 0; i < size; i++) top[i] = up_row[i];
+    }
+    if (cand_ur) {
+      int tr = (int)rec->tr_size;
+      if (tr > size) tr = size;
+      if (tr > 0) {
+        for (int i = 0; i < tr; i++) top[size + i] = up_row[size + i];
+        int32_t ext = top[size + tr - 1];
+        for (int i = tr; i < size; i++) top[size + i] = ext;
+      } else {
+        int32_t ext = top[size - 1];
+        for (int i = 0; i < size; i++) top[size + i] = ext;
+      }
+    }
+    if (cand_left) {
+      for (int i = 0; i < size; i++) left[i] = lf_col[(ptrdiff_t)i * lf_step];
+    }
+    if (cand_bl) {
+      int bl = (int)rec->bl_size;
+      if (bl > size) bl = size;
+      if (bl > 0) {
+        for (int i = 0; i < bl; i++) left[size + i] = lf_col[(ptrdiff_t)(size + i) * lf_step];
+        int32_t ext = left[size + bl - 1];
+        for (int i = bl; i < size; i++) left[size + i] = ext;
+      } else {
+        int32_t ext = left[size - 1];
+        for (int i = 0; i < size; i++) left[size + i] = ext;
+      }
     }
   }
 

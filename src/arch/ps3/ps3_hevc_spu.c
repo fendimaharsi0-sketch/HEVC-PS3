@@ -64,6 +64,8 @@ struct ps3_hevc_spu_pool {
   sys_spu_thread_t   ent_threads[2];
   int                ent_thread_init[2];
   int                ent_thread_conn[2];
+  hts_mutex_t        ent_lock;
+  int                ent_lock_init;
 
   uint32_t           seq;
   uint32_t           ent_seq;
@@ -134,6 +136,8 @@ ps3_hevc_spu_pool_t *ps3_hevc_spu_create(int max_spes)
   ps3_hevc_spu_pool_t *pool = calloc(1, sizeof(*pool));
   if (pool == NULL)
     return NULL;
+  hts_mutex_init(&pool->ent_lock);
+  pool->ent_lock_init = 1;
 
   pool->jobs = memalign(128, (size_t)HEVC_SPU_MAX_SPES * sizeof(hevc_spu_job_t));
   pool->ent_jobs = memalign(128, 2u * sizeof(hevc_ent_job_t));
@@ -380,6 +384,9 @@ void ps3_hevc_spu_destroy(ps3_hevc_spu_pool_t *pool)
   if (pool->image_loaded)
     sysSpuImageClose(&pool->image);
 
+  if (pool->ent_lock_init)
+    hts_mutex_destroy(&pool->ent_lock);
+
   free(pool->deblock_buf);
   free(pool->sao_buf);
   for (int c = 0; c < 3; c++)
@@ -616,7 +623,50 @@ void ps3_hevc_spu_filter_frame(ps3_hevc_spu_pool_t *pool,
         for (int c = 0; c < 3; c++)
           j->sao_hborder_ea[c] = ptr_to_ea(pool->hborder_buf[c]);
       }
-      dispatch_and_wait(pool, n_spes);
+
+      /* Dynamic 6-SPE SAO work-stealing: if the 2 Entropy SPEs are idle, let
+       * them pull rows from the exact same atomic counter ctr_s_ea. */
+      int n_ent_sao = 0;
+      if (pool->ent_started && pool->num_ent > 0 && pool->ent_pack_jobs != NULL &&
+          hts_mutex_trylock(&pool->ent_lock) == 0) {
+        n_ent_sao = pool->num_ent;
+        uint32_t eseq = ++pool->ent_seq;
+        for (int i = 0; i < n_ent_sao; i++) {
+          hevc_ent_pack_job_t *pj = (hevc_ent_pack_job_t *)(void *)&pool->ent_pack_jobs[i];
+          memset(&pool->ent_pack_jobs[i], 0, sizeof(hevc_ent_job_t));
+          pj->cmd  = HEVC_ENT_CMD_SAO_ROWS;
+          pj->seq  = eseq;
+          pj->pack = pool->jobs[0];
+        }
+      }
+
+      if (n_ent_sao > 0) {
+        __asm__ volatile("sync" ::: "memory");
+        for (int i = 0; i < n_spes; i++) {
+          uint64_t ea = ptr_to_ea(&pool->jobs[i]);
+          sysSpuThreadWriteMb(pool->threads[i], (u32)(ea >> 32));
+          sysSpuThreadWriteMb(pool->threads[i], (u32)(ea & 0xFFFFFFFFu));
+        }
+        for (int i = 0; i < n_ent_sao; i++) {
+          uint64_t ea = ptr_to_ea(&pool->ent_pack_jobs[i]);
+          sysSpuThreadWriteMb(pool->ent_threads[i], (u32)(ea >> 32));
+          sysSpuThreadWriteMb(pool->ent_threads[i], (u32)(ea & 0xFFFFFFFFu));
+        }
+        for (int i = 0; i < n_spes; i++) {
+          sys_event_t ev;
+          if (sysEventQueueReceive(pool->event_q, &ev, 0) == 0)
+            pool->total_ticks += (uint32_t)ev.data_3;
+        }
+        for (int i = 0; i < n_ent_sao; i++) {
+          sys_event_t ev;
+          if (sysEventQueueReceive(pool->ent_q, &ev, 5000000ULL) != 0)
+            break;
+        }
+        __asm__ volatile("sync" ::: "memory");
+        hts_mutex_unlock(&pool->ent_lock);
+      } else {
+        dispatch_and_wait(pool, n_spes);
+      }
       pool->flt_sao_us += (uint64_t)(arch_get_ts() - hb_t1);
     }
   }
@@ -681,6 +731,7 @@ void ps3_hevc_spu_pack_rsx_ent(ps3_hevc_spu_pool_t *pool,
   else if ((uint32_t)n_ent > pairs)
     n_ent = (int)pairs;
 
+  hts_mutex_lock(&pool->ent_lock);
   uint32_t seq = ++pool->ent_seq;
   for (int i = 0; i < n_ent; i++) {
     hevc_ent_pack_job_t *pj = (hevc_ent_pack_job_t *)(void *)&pool->ent_pack_jobs[i];
@@ -721,6 +772,7 @@ void ps3_hevc_spu_pack_rsx_ent(ps3_hevc_spu_pool_t *pool,
   }
 
   __asm__ volatile("sync" ::: "memory");
+  hts_mutex_unlock(&pool->ent_lock);
 }
 
 int ps3_hevc_spu_recon_frame(ps3_hevc_spu_pool_t *pool,
@@ -834,14 +886,16 @@ int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,
   if (count < 1)
     count = 1;
 
+  hts_mutex_lock(&pool->ent_lock);
+  int err = -1;
   uint64_t entries_ea = 0ULL;
   if (is_wpp) {
     uint32_t ne = num_entry_points + 1u;
     if (ne > 512u)
-      return -1;
+      goto ent_out;
     size_t need_e = (size_t)ne * sizeof(hevc_ent_entry_t);
     if (ensure_aligned_buf((void **)&pool->ent_entries_buf, &pool->ent_entries_cap, need_e) != 0)
-      return -1;
+      goto ent_out;
     memcpy(pool->ent_entries_buf, entries, need_e);
     entries_ea = ptr_to_ea(pool->ent_entries_buf);
   }
@@ -858,7 +912,7 @@ int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,
     size_t top_sz  = (size_t)job_tmpl->ctb_height * sizeof(hevc_ent_wpp_top_t);
     if (ensure_aligned_buf((void **)&pool->wpp_sync_buf, &pool->wpp_sync_cap, sync_sz) != 0 ||
         ensure_aligned_buf((void **)&pool->wpp_top_buf, &pool->wpp_top_cap, top_sz) != 0)
-      return -1;
+      goto ent_out;
     memset(pool->wpp_sync_buf, 0, sync_sz);
     __asm__ volatile("dcbf 0,%0" :: "r"(&pool->wpp_sync_buf[job_tmpl->ctb_height]) : "memory");
     sync_ea = ptr_to_ea(pool->wpp_sync_buf);
@@ -890,7 +944,7 @@ int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,
     sysSpuThreadWriteMb(pool->ent_threads[i], (u32)(ea & 0xFFFFFFFFu));
   }
 
-  int err = 0;
+  err = 0;
   for (int i = 0; i < count; i++) {
     sys_event_t ev;
     if (sysEventQueueReceive(pool->ent_q, &ev, 5000000ULL) == 0) {
@@ -904,5 +958,7 @@ int ps3_hevc_spu_ent_frame(ps3_hevc_spu_pool_t *pool,
   }
 
   __asm__ volatile("sync" ::: "memory");
+ent_out:
+  hts_mutex_unlock(&pool->ent_lock);
   return err;
 }
