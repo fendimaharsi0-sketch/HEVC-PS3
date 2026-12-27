@@ -470,10 +470,30 @@ get_sub_mpl_timestamp(const char *buf, int *start, int *stop,
 /**
  *
  */
+static const char *
+skip_bom_and_ws(const char *buf, size_t len, size_t *out_len)
+{
+  const uint8_t *u = (const uint8_t *)buf;
+  if(len >= 3 && u[0] == 0xef && u[1] == 0xbb && u[2] == 0xbf) {
+    buf += 3;
+    len -= 3;
+  }
+  while(len > 0 && (*buf == ' ' || *buf == '\t' || *buf == '\r' || *buf == '\n')) {
+    buf++;
+    len--;
+  }
+  if(out_len != NULL)
+    *out_len = len;
+  return buf;
+}
+
 static int
 is_sub(const char *buf, size_t len)
 {
   int start, stop;
+  buf = skip_bom_and_ws(buf, len, &len);
+  if(len < 5)
+    return 0;
   return get_sub_mpl_timestamp(buf, &start, &stop, '{', '}') != -1;
 }
 
@@ -485,6 +505,9 @@ static int
 is_mpl(const char *buf, size_t len)
 {
   int start, stop;
+  buf = skip_bom_and_ws(buf, len, &len);
+  if(len < 5)
+    return 0;
   return get_sub_mpl_timestamp(buf, &start, &stop, '[', ']') != -1;
 }
 
@@ -551,6 +574,9 @@ static int
 is_txt(const char *buf, size_t len)
 {
   int x;
+  buf = skip_bom_and_ws(buf, len, &len);
+  if(len < 24)
+    return 0;
   return sscanf(buf, "%02d:%2d:%02d:%02d %02d:%02d:%02d:%02d ",
                 &x, &x, &x, &x, &x, &x, &x, &x) == 8;
 }
@@ -628,6 +654,9 @@ static int
 is_tmp(const char *buf, size_t len)
 {
   int x;
+  buf = skip_bom_and_ws(buf, len, &len);
+  if(len < 9)
+    return 0;
   return sscanf(buf, "%02d:%2d:%02d:", &x, &x, &x) == 3;
 }
 
@@ -1009,15 +1038,32 @@ subtitles_probe(const char *url)
 {
   const char *ret;
   buf_t *b = fa_load(url, NULL);
+  if(b == NULL)
+    return NULL;
 
-  if(is_txt(buf_cstr(b), buf_len(b)))
-    ret = "TXT";
-  else if(is_mpl(buf_cstr(b), buf_len(b)))
-    ret = "MPL";
-  else if(is_sub(buf_cstr(b), buf_len(b)))
+  const uint8_t *u8 = buf_c8(b);
+  if(buf_len(b) > 2 && ((u8[0] == 0xff && u8[1] == 0xfe) ||
+                        (u8[0] == 0xfe && u8[1] == 0xff))) {
+    b = utf16_to_utf8(b);
+    if(b == NULL)
+      return NULL;
+  }
+
+  size_t len = 0;
+  const char *s = skip_bom_and_ws(buf_cstr(b), buf_len(b), &len);
+
+  if(is_sub(s, len))
     ret = "SUB";
-  else if(is_tmp(buf_cstr(b), buf_len(b)))
+  else if(is_mpl(s, len))
+    ret = "MPL";
+  else if(is_txt(s, len))
+    ret = "TXT";
+  else if(is_tmp(s, len))
     ret = "TMP";
+  else if(is_srt(s, len))
+    ret = "SRT";
+  else if(is_ass(s, len))
+    ret = "ASS / SSA";
   else if(is_timedtext(b))
     ret = "TimedText";
   else
