@@ -70,6 +70,12 @@ codecname(enum AVCodecID id)
   case AV_CODEC_ID_TEXT:
   case AV_CODEC_ID_MOV_TEXT:
     return "Text";
+  case AV_CODEC_ID_SUBRIP:
+    return "SRT";
+  case AV_CODEC_ID_WEBVTT:
+    return "WebVTT";
+  case AV_CODEC_ID_ASS:
+    return "ASS";
   case AV_CODEC_ID_SSA:
     return "SSA";
 
@@ -575,15 +581,27 @@ fa_lavf_load_meta(metadata_t *md, AVFormatContext *fctx,
 	break;
       case AVMEDIA_TYPE_SUBTITLE:
 	if(codec == NULL || avctx == NULL) {
-	  /* Media without a usable decoder (e.g. bitmap/PGS subtitle) must not
-	     appear as an embedded subtitle track; otherwise its binary payload
-	     is passed to the cleartext overlay renderer and crashes the player. */
-	  TRACE(TRACE_DEBUG, "Probe",
-		" Ignoring unsupported subtitle stream #%d (codec %s)",
-		i, codecname(par->codec_id));
-	  if(avctx != NULL)
-	    avcodec_free_context(&avctx);
-	  continue;
+	  /* Allow safe text-based subtitles handled natively by video_overlay.c
+	     and DVD SPU handled by dvdspu.c even when FFmpeg subtitle decoders
+	     are disabled; drop bitmap formats without a decoder to avoid
+	     feeding binary payloads to the cleartext renderer. */
+	  switch(par->codec_id) {
+	  case AV_CODEC_ID_TEXT:
+	  case AV_CODEC_ID_MOV_TEXT:
+	  case AV_CODEC_ID_SUBRIP:
+	  case AV_CODEC_ID_WEBVTT:
+	  case AV_CODEC_ID_ASS:
+	  case AV_CODEC_ID_SSA:
+	  case AV_CODEC_ID_DVD_SUBTITLE:
+	    break;
+	  default:
+	    TRACE(TRACE_DEBUG, "Probe",
+		  " Ignoring unsupported subtitle stream #%d (codec %s)",
+		  i, codecname(par->codec_id));
+	    if(avctx != NULL)
+	      avcodec_free_context(&avctx);
+	    continue;
+	  }
 	}
 	tn = ++strack;
 	break;
