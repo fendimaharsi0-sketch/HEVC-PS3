@@ -450,20 +450,24 @@ load_ttml(const char *url, buf_t *buf)
  *
  */
 static int
-get_sub_mpl_timestamp(const char *buf, int *start, int *stop,
+get_sub_mpl_timestamp(const char *buf, double *start, double *stop,
                       char left, char right)
 {
   const char *b = buf;
+  const char *end = NULL;
   if(*b != left)
     return -1;
-  *start = strtol(b + 1, (char **)&b, 10);
-  if(b[0] != right || b[1] != left)
+  *start = my_str2double(b + 1, &end);
+  if(end == NULL || end == b + 1 || end[0] != right || end[1] != left)
     return -1;
-  *stop = strtol(b + 2, (char **)&b, 10);
-  if(b[0] != right)
+  const char *b2 = end + 2;
+  *stop = my_str2double(b2, &end);
+  if(end == NULL || end == b2 || end[0] != right)
+    return -1;
+  if(!(*start >= 0.0) || !(*stop >= 0.0))
     return -1;
 
-  return b + 1 - buf;
+  return (int)(end + 1 - buf);
 }
 
 
@@ -490,7 +494,7 @@ skip_bom_and_ws(const char *buf, size_t len, size_t *out_len)
 static int
 is_sub(const char *buf, size_t len)
 {
-  int start, stop;
+  double start, stop;
   buf = skip_bom_and_ws(buf, len, &len);
   if(len < 5)
     return 0;
@@ -504,7 +508,7 @@ is_sub(const char *buf, size_t len)
 static int
 is_mpl(const char *buf, size_t len)
 {
-  int start, stop;
+  double start, stop;
   buf = skip_bom_and_ws(buf, len, &len);
   if(len < 5)
     return 0;
@@ -538,18 +542,18 @@ load_sub_variant(const char *url, char *buf, size_t len, AVRational *fr,
     tagflags |= TEXT_PARSE_SLASH_PREFIX;
 
   LINEPARSE(s, buf) {
-    int start, stop;
+    double start, stop;
     int x = get_sub_mpl_timestamp(s, &start, &stop, left, right);
     if(x <= 0)
       continue;
 
     s += x;
 
-    if(!mpl && start == 1 && stop == 1) {
+    if(!mpl && start == 1.0 && stop == 1.0) {
       // Set framerate
       fr0.num = my_str2double(s, NULL) * 1000000.0;
       fr0.den = 1000000;
-      fr = &fr0;
+      fr = (fr0.num > 0) ? &fr0 : &sub_default;
       continue;
     }
 
@@ -559,8 +563,8 @@ load_sub_variant(const char *url, char *buf, size_t len, AVRational *fr,
     }
 
     es_insert_text(es, s,
-                   1000000LL * start * fr->den / fr->num,
-                   1000000LL * stop  * fr->den / fr->num,
+                   (int64_t)(1000000.0 * start * fr->den / fr->num + 0.5),
+                   (int64_t)(1000000.0 * stop  * fr->den / fr->num + 0.5),
                    tagflags);
   }
   return es;
