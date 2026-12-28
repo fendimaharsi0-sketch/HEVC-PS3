@@ -52,36 +52,36 @@ video_subtitles_lavc(media_pipe_t *mp, media_buf_t *mb,
   av_init_packet(&avpkt);
   avpkt.data = mb->mb_data;
   avpkt.size = mb->mb_size;
+  avpkt.pts  = mb->mb_pts;
+  avpkt.dts  = mb->mb_dts;
+
+  if(avcodec_decode_subtitle2(ctx, &sub, &got_sub, &avpkt) < 0 || !got_sub)
+    return;
+
+  int64_t start = (mb->mb_pts == PTS_UNSET) ?
+    PTS_UNSET : mb->mb_pts + (int64_t)sub.start_display_time * 1000;
 
   vo = calloc(1, sizeof(video_overlay_t));
   vo->vo_type = VO_TIMED_FLUSH;
-  vo->vo_start = mb->mb_pts;
+  vo->vo_start = start;
   video_overlay_enqueue(mp, vo);
 
-  if(avcodec_decode_subtitle2(ctx, &sub, &got_sub, &avpkt) < 1 || !got_sub)
-    return;
-
-  if(sub.num_rects == 0)
-  {
-    // Flush screen
-    vo = calloc(1, sizeof(video_overlay_t));
-    vo->vo_type = VO_TIMED_FLUSH;
-    vo->vo_start = mb->mb_pts + sub.start_display_time * 1000;
-    video_overlay_enqueue(mp, vo);
-  }
-  else
-  {
-
+  if(sub.num_rects > 0) {
     for(i = 0; i < sub.num_rects; i++) {
       AVSubtitleRect *r = sub.rects[i];
 
       switch(r->type) {
 
       case SUBTITLE_BITMAP:
+		if(r->w <= 0 || r->h <= 0 || r->data[0] == NULL || r->data[1] == NULL)
+		  break;
+
 		vo = calloc(1, sizeof(video_overlay_t));
 
-		vo->vo_start = mb->mb_pts + sub.start_display_time * 1000;
-		vo->vo_stop  = mb->mb_pts + sub.end_display_time * 1000;
+		vo->vo_start = start;
+		vo->vo_stop  = (mb->mb_pts == PTS_UNSET ||
+				sub.end_display_time == UINT32_MAX) ?
+		  PTS_UNSET : mb->mb_pts + (int64_t)sub.end_display_time * 1000;
 
 		vo->vo_canvas_width  = ctx->width ? ctx->width : 720;
 		vo->vo_canvas_height = ctx->height ? ctx->height : 576;
@@ -99,7 +99,9 @@ video_subtitles_lavc(media_pipe_t *mp, media_buf_t *mb,
 		/*
 		 * In modern FFmpeg, AVPicture was completely removed and AVSubtitleRect
 		 * defines data[4] and linesize[4] directly at the struct root.
-		 * data[0] contains the paletted bitmap indices and data[1] holds the 32-bit CLUT.
+		 * data[0] contains the paletted bitmap indices and data[1] holds the 32-bit CLUT
+		 * packed as 0xAARRGGBB. On big-endian targets, RSX uploads PIXMAP_BGR32 with
+		 * REMAP_ABGR (0xAABBGGRR), so swap R and B to match dvdspu.c.
 		 */
 		const uint8_t *src = r->data[0];
 		const uint32_t *clut = (uint32_t *)r->data[1];
@@ -107,21 +109,28 @@ video_subtitles_lavc(media_pipe_t *mp, media_buf_t *mb,
 		for(y = 0; y < r->h; y++) {
 		  uint32_t *dst = (uint32_t *)(vo->vo_pixmap->pm_data +
 						   y * vo->vo_pixmap->pm_linesize);
-		  for(x = 0; x < r->w; x++)
-			*dst++ = clut[src[x]];
+		  for(x = 0; x < r->w; x++) {
+		    uint32_t c = clut[src[x]];
+#if defined(__BIG_ENDIAN__) || defined(WORDS_BIGENDIAN)
+		    c = (c & 0xff00ff00U) |
+		        ((c & 0x00ff0000U) >> 16) |
+		        ((c & 0x000000ffU) << 16);
+#endif
+		    *dst++ = c;
+		  }
 
 		  src += r->linesize[0];
 		}
 		video_overlay_enqueue(mp, vo);
 		break;
 
-		  case SUBTITLE_ASS:
+      case SUBTITLE_ASS:
 		sub_ass_render(mp, r->ass,
 				   ctx->subtitle_header, ctx->subtitle_header_size,
 				   mb->mb_font_context);
 		break;
 
-		  default:
+      default:
 		break;
       }
     }
