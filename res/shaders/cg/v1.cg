@@ -1,0 +1,30 @@
+void main(
+  float4 a_position : POSITION,
+  float4 a_color    : COLOR0,
+  float4 a_texcoord : TEXCOORD0,
+
+  uniform float4   u_color,
+  uniform float4   u_color_offset,
+  uniform float4x4 u_modelview,
+  uniform float3   u_blur,
+
+  out float4 o_position : POSITION,
+  out float4 f_col_mul  : TEXCOORD0,
+  out float4 f_col_off  : TEXCOORD1,
+  out float4 f_tex      : TEXCOORD2,
+  out float3 f_blur     : TEXCOORD3)
+{
+  static const float4x4 projection = float4x4(
+    2.414213, 0.0,      0.0,      0.0,
+    0.0,      2.414213, 0.0,      0.0,
+    0.0,      0.0,      1.033898, 2.033898,
+    0.0,      0.0,     -1.0,      0.0
+  );
+
+  // u_modelview is uploaded column-major from Movian's Mtx; post-multiply matches GLSL.
+  o_position = mul(projection, mul(float4(a_position.xyz, 1.0), u_modelview));
+  f_col_off  = u_color_offset;
+  f_col_mul  = a_color * u_color;
+  f_tex      = a_texcoord;
+  f_blur     = float3(u_blur.x + (1.0 - a_position.w), u_blur.yz);
+}

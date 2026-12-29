@@ -1,5 +1,4 @@
-CGC ?= $(shell which cgc 2>/dev/null || echo /opt/nvidia-cg-toolkit/bin/cgc)
-CGCOMP ?= $(shell which cgcomp 2>/dev/null || echo $(CURDIR)/../../ps3dev/bin/cgcomp)
+RSX_CGC ?= $(shell which rsx-cgc 2>/dev/null || echo $(if $(PS3DEV),$(PS3DEV)/bin/rsx-cgc,$(CURDIR)/../../ps3dev/bin/rsx-cgc))
 
 all: 	v1.vp \
 	yuv2rgb_v.vp \
@@ -12,22 +11,14 @@ all: 	v1.vp \
 	f_tex_stencil.fp \
 	f_tex_stencil_blur.fp
 
-%.fp40: ../glsl/%.glsl
-	$(CGC) -oglsl -profile fp40 $< >$@
+%.fp: ../cg/%.cg
+	$(RSX_CGC) -quiet -profile rsx_fp -bin -o $@ $<
 
-%.fp: %.fp40
-	$(CGCOMP) -a -f $< $@
-	@gio trash $< 2>/dev/null || true
-
-%.vp40: ../glsl/%.glsl
-	$(CGC) -oglsl -profile vp40 $< >$@
-
-%.vp: %.vp40
-	$(CGCOMP) -a -v $< $@
-	@gio trash $< 2>/dev/null || true
+%.vp: ../cg/%.cg
+	$(RSX_CGC) -quiet -profile rsx_vp -bin -o $@ $<
 
 clean:
-	@for f in *.fp *.vp *.fp40 *.vp40; do \
+	@for f in *.fp *.vp; do \
 		if [ -e "$$f" ]; then \
 			gio trash "$$f" 2>/dev/null || true; \
 		fi; \

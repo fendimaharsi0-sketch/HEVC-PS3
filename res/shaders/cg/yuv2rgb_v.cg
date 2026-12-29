@@ -1,0 +1,22 @@
+void main(
+  float4 a_position : POSITION,
+  float4 a_texcoord : TEXCOORD0,
+
+  uniform float4x4 u_modelview,
+
+  out float4 o_position : POSITION,
+  out float2 f_tex0     : TEXCOORD0,
+  out float2 f_tex1     : TEXCOORD1)
+{
+  static const float4x4 projection = float4x4(
+    2.414213, 0.0,      0.0,      0.0,
+    0.0,      2.414213, 0.0,      0.0,
+    0.0,      0.0,      1.033898, 2.033898,
+    0.0,      0.0,     -1.0,      0.0
+  );
+
+  // u_modelview is uploaded column-major from Movian's Mtx; post-multiply matches GLSL.
+  o_position = mul(projection, mul(float4(a_position.xyz, 1.0), u_modelview));
+  f_tex0     = a_texcoord.xy;
+  f_tex1     = a_texcoord.zw;
+}

@@ -1,0 +1,16 @@
+float4 main(
+  float2 f_tex0 : TEXCOORD0,
+  uniform sampler2D u_t0 : TEXUNIT0,
+  uniform sampler2D u_t1 : TEXUNIT1,
+  uniform sampler2D u_t2 : TEXUNIT2,
+  uniform float4x4  u_colormtx,
+  uniform float4    u_color) : COLOR0
+{
+  // gv_cmatrix_cur is stored column-major (Y, U, V, bias columns); post-multiply matches GLSL.
+  float3 rgb = mul(float4(tex2D(u_t0, f_tex0).r,
+                          tex2D(u_t1, f_tex0).r,
+                          tex2D(u_t2, f_tex0).r,
+                          1.0), u_colormtx).xyz;
+
+  return float4(rgb, u_color.a);
+}
