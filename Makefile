@@ -71,8 +71,7 @@ MAKE_SELF	:= $(PS3DEV)/bin/make_self
 SFO		:= $(PS3DEV)/bin/sfo
 PKG		:= $(PS3DEV)/bin/pkg
 MKBUNDLE	:= $(CURDIR)/support/mkbundle
-CGC		?= $(shell which cgc 2>/dev/null || echo /opt/nvidia-cg-toolkit/bin/cgc)
-CGCOMP		?= $(PS3DEV)/bin/cgcomp
+RSX_CGC		?= $(PS3DEV)/bin/rsx-cgc
 
 PROG=${BUILDDIR}/movian
 LIB=${BUILDDIR}/libmovian
@@ -964,21 +963,17 @@ RSX_SHADERS = \
 	$(SHADERS_DIR)/yuv2rgb_1f_ccs.fp \
 	$(SHADERS_DIR)/yuv2rgb_2f_ccs.fp
 
-$(SHADERS_DIR)/%.fp: res/shaders/glsl/%.glsl
+$(SHADERS_DIR)/%.fp: res/shaders/cg/%.cg
 	@mkdir -p $(dir $@) $(BUILDDIR)
-	$(CGC) -oglsl -profile fp40 $< > $(BUILDDIR)/$*.fp40
-	$(CGCOMP) -a -f $(BUILDDIR)/$*.fp40 $@
-	@gio trash $(BUILDDIR)/$*.fp40 2>/dev/null || true
+	$(RSX_CGC) -quiet -profile rsx_fp -bin -o $@ $<
 
-$(SHADERS_DIR)/%.vp: res/shaders/glsl/%.glsl
+$(SHADERS_DIR)/%.vp: res/shaders/cg/%.cg
 	@mkdir -p $(dir $@) $(BUILDDIR)
-	$(CGC) -oglsl -profile vp40 $< > $(BUILDDIR)/$*.vp40
-	$(CGCOMP) -a -v $(BUILDDIR)/$*.vp40 $@
-	@gio trash $(BUILDDIR)/$*.vp40 2>/dev/null || true
+	$(RSX_CGC) -quiet -profile rsx_vp -bin -o $@ $<
 
 shaders: $(RSX_SHADERS)
 	@gio trash $(BUILDDIR)/bundles/res/shaders/rsx.* 2>/dev/null || true
-	@echo "All RSX shaders compiled successfully to $(SHADERS_DIR)/ with cgcomp."
+	@echo "All RSX shaders compiled successfully to $(SHADERS_DIR)/ with rsx-cgc."
 
 install: $(PKG_FILE)
 	cp $< $(PS3INSTALL)/$(PKGNAME).pkg
